@@ -1,0 +1,31 @@
+
+# PlatformIO build files
+.pio/
+
+# VS Code settings
+.vscode/*
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/tasks.json
+!.vscode/c_cpp_properties.json
+
+# Arduino IDE
+*.ino.cpp
+*.elf
+*.hex
+*.bin
+*.map
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Local secrets and configuration
+secrets.h
+secrets.ini
+.env
+.env.*
+
+# Temporary files
+*.log
+*.tmp
