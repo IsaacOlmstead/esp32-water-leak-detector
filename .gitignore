@@ -1,6 +1,8 @@
 
 # PlatformIO build files
 .pio/
+/build/
+/sim-data/
 
 # VS Code settings
 .vscode/*
