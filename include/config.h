@@ -17,9 +17,10 @@ struct MonitorSettings {
 };
 
 namespace HardwarePins {
-constexpr int kFlowSensorPin = -1;  // UNCONFIRMED - check board silkscreen.
-constexpr int kSdClockPin = -1;     // UNCONFIRMED - check board silkscreen.
-constexpr int kSdMisoPin = -1;      // UNCONFIRMED - check board silkscreen.
-constexpr int kSdMosiPin = -1;     // UNCONFIRMED - check board silkscreen.
-constexpr int kSdChipSelectPin = -1;  // UNCONFIRMED - check board silkscreen.
+constexpr int kFlowSensorPin = 10;  // UNVERIFIED: GPIO interrupt input.
+constexpr int kPressureAdcPin = 0;  // UNVERIFIED: ADC1 input.
+constexpr int kSdClockPin = 4;      // UNVERIFIED: SPI SCK.
+constexpr int kSdMisoPin = 5;       // UNVERIFIED: SPI MISO.
+constexpr int kSdMosiPin = 6;       // UNVERIFIED: SPI MOSI.
+constexpr int kSdChipSelectPin = 7; // UNVERIFIED: SPI CS.
 }  // namespace HardwarePins

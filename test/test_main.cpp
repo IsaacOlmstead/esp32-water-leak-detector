@@ -1,4 +1,5 @@
 #include "csv_logger.h"
+#include "dashboard.h"
 #include "file_settings_store.h"
 #include "flow_monitor.h"
 #include "hardware_interfaces.h"
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -208,6 +210,134 @@ std::string lastLine(const std::string& text) {
         }
     }
     return last;
+}
+
+void writeDashboardRow(std::ostream& output, const std::string& timestamp,
+                       double flow, double dailyChange) {
+    output << timestamp << ',' << flow << ",10,5," << dailyChange
+           << ",10,10,true,,,1,\n";
+}
+
+void testDashboardDataApiAndPrivacy() {
+    const TemporaryDirectory directory("dashboard");
+    {
+        std::ofstream previous(directory.path() / "water_2026-11-30.csv");
+        previous << "timestamp,flow_rate_l_per_min,total_volume_l,daily_volume_l,"
+                    "daily_change_l,pulse_count,uptime_seconds,wifi_connected,"
+                    "sensor_error,storage_error,boot_count,leak_event\n";
+        writeDashboardRow(previous, "2026-11-30T23:59:50+00:00", 2.0, 0.5);
+    }
+    {
+        std::ofstream current(directory.path() / "water_2026-12-01.csv");
+        current << "timestamp,flow_rate_l_per_min,total_volume_l,daily_volume_l,"
+                   "daily_change_l,pulse_count,uptime_seconds,wifi_connected,"
+                   "sensor_error,storage_error,boot_count,leak_event\n";
+        writeDashboardRow(current, "2026-12-01T00:00:10+00:00", 4.0, 1.0);
+        current << "corrupt,row,that,cannot,be,parsed,at,all\n";
+        current << "2026-12-01T00:00:20+00:00,9,10,5,7";
+    }
+
+    DashboardStatus status;
+    status.flowRateLitersPerMinute = 4.0;
+    status.todayLiters = 1.0;
+    status.lifetimeLiters = 11.0;
+    status.uptimeSeconds = 120;
+    status.bootCount = 2;
+    status.firmwareVersion = "1.2.3";
+    status.wifiStatus = "available";
+    status.sdStatus = "available";
+    status.lastUpdated = "2026-12-01T00:00:10+00:00";
+    DashboardApi api(directory.path(), status);
+
+    const std::string statusJson = api.statusJson();
+    require(statusJson.find("\"flow_rate_lpm\":4") != std::string::npos &&
+                statusJson.find("\"wifi_status\":\"available\"") !=
+                    std::string::npos,
+            "status API exposes required public monitor state");
+    const std::string history24 = api.historyJson("24h");
+    const std::string history14 = api.historyJson("14d");
+    require(countOccurrences(history24, "\"flow_lpm\"") == 288,
+            "24-hour history contains 5-minute buckets");
+    require(countOccurrences(history14, "\"flow_lpm\"") == 336,
+            "14-day history contains hourly buckets");
+    require(countOccurrences(history14, "\"volume_l\"") == 14,
+            "14-day history includes totals for missing days");
+    require(history14.find("\"date\":\"2026-11-30\",\"volume_l\":0.5") !=
+                    std::string::npos &&
+                history14.find("\"date\":\"2026-12-01\",\"volume_l\":1") !=
+                    std::string::npos,
+            "daily totals preserve the midnight split across both dates");
+    require(countOccurrences(api.dayJson("2026-12-01"), "\"flow_lpm\"") == 1,
+            "daily API skips corrupt and unterminated partial CSV rows");
+    require(api.dayJson("2026-11-29").find("\"samples\":[]") !=
+                std::string::npos,
+            "missing daily CSV produces an empty day response");
+
+    const auto emptyDirectory = directory.path() / "empty";
+    std::filesystem::create_directories(emptyDirectory);
+    DashboardApi emptyApi(emptyDirectory, status);
+    require(countOccurrences(emptyApi.historyJson("24h"), "\"flow_lpm\"") ==
+                288,
+            "empty SD directory returns bounded zero-filled history");
+    DashboardStatus clockUnavailable = status;
+    clockUnavailable.lastUpdated.clear();
+    require(DashboardApi(emptyDirectory, clockUnavailable)
+                    .historyJson("14d")
+                    .find("\"points\":[]") != std::string::npos,
+            "history does not invent dates when the clock is unavailable");
+    status.sdStatus = "unavailable";
+    DashboardApi unavailableApi(directory.path(), status);
+    require(unavailableApi.dayJson("2026-12-01").find("\"samples\":[]") !=
+                std::string::npos &&
+                unavailableApi.historyJson("14d").find("\"flow_lpm\":0") !=
+                    std::string::npos,
+            "unavailable SD returns empty history without attempting file reads");
+
+    bool invalidRangeRejected = false;
+    try {
+        (void)api.historyJson("all");
+    } catch (const std::invalid_argument&) {
+        invalidRangeRejected = true;
+    }
+    require(invalidRangeRejected, "history range is validated");
+    bool invalidDateRejected = false;
+    try {
+        (void)api.dayJson("2026-02-30");
+    } catch (const std::invalid_argument&) {
+        invalidDateRejected = true;
+    }
+    require(invalidDateRejected, "invalid calendar dates are rejected");
+
+    const std::vector<DashboardRequest> requests = {
+        {"GET", "/api/status", ""},
+        {"GET", "/api/history", "range=24h"},
+        {"GET", "/api/history", "range=14d"},
+        {"GET", "/api/day", "date=2026-12-01"},
+        {"GET", "/api/day", "date=invalid"},
+        {"GET", "/api/history", "range=all"},
+        {"GET", "/api/no-such-route", ""},
+        {"GET", "/api/status", "unexpected=value"},
+        {"POST", "/api/status", ""},
+    };
+    const std::regex credentialField(
+        R"regex("(password|passwd|secret|token|credential|ssid|api[_-]?key|private[_-]?key|authorization)"\s*:)regex",
+        std::regex_constants::icase);
+    for (const auto& request : requests) {
+        const DashboardResponse response = api.handle(request);
+        require(!std::regex_search(response.body, credentialField),
+                "API response must not contain credential-like fields");
+    }
+    require(api.handle({"POST", "/api/status", ""}).statusCode == 405,
+            "dashboard API rejects non-GET methods");
+    require(api.handle({"GET", "/api/history", "range=24h&admin=true"})
+                .statusCode == 400,
+            "history rejects extra parameters");
+    require(api.handle({"GET", "/", ""}).body.find("Barn water monitor") !=
+                std::string::npos,
+            "dashboard UI is served at the root route");
+    require(api.handle({"GET", "/chart.js", ""}).body.find("1.0.0") !=
+                std::string::npos,
+            "dashboard serves its pinned local chart script");
 }
 
 void testFlowAndRollover() {
@@ -721,6 +851,8 @@ void testUpdateStateMachineAndFailureCases() {
 int main() {
     const std::vector<std::pair<std::string, void (*)()>> tests = {
         {"flow and midnight rollover", testFlowAndRollover},
+        {"dashboard APIs, history, and credential privacy",
+         testDashboardDataApiAndPrivacy},
         {"midnight allocation and continuous uptime",
          testMidnightSampleIsLoggedAndUptimeContinues},
         {"CSV and offline Wi-Fi", testCsvAndOfflineSimulation},

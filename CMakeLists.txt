@@ -8,6 +8,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(water_monitor_core
     src/config.cpp
     src/csv_logger.cpp
+    src/dashboard.cpp
+    src/dashboard_assets.cpp
     src/flow_monitor.cpp
     src/leak_detector.cpp
     src/settings_store.cpp

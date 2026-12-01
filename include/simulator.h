@@ -3,6 +3,7 @@
 #include "flow_monitor.h"
 #include "simulator_config.h"
 #include "update_simulator.h"
+#include "dashboard.h"
 
 #include <cstddef>
 #include <string>
@@ -20,6 +21,9 @@ struct SimulationResult {
     std::string persistenceError;
     UpdateState updateState = UpdateState::Idle;
     std::string updateError;
+    DashboardStatus dashboardStatus;
+    bool dashboardAvailable = true;
+    std::string dashboardError;
 };
 
 SimulationResult runSimulation(const SimulatorConfig& config);
