@@ -1,15 +1,137 @@
 #if defined(ARDUINO_ARCH_ESP32)
 
 #include <Arduino.h>
+#include <ESPmDNS.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include <cstring>
+
+#include "dashboard_assets.h"
+#include "ota_updater.h"
+
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#include "secrets.example.h"
+#endif
+
+#ifndef WATER_MDNS_HOSTNAME
+#define WATER_MDNS_HOSTNAME "barn-water"
+#endif
+
+namespace {
+WebServer webServer(80);
+bool mdnsStarted = false;
+bool networkStarted = false;
+
+bool validDate(const String& date) {
+    if (date.length() != 10 || date[4] != '-' || date[7] != '-') {
+        return false;
+    }
+    for (unsigned int i = 0; i < date.length(); ++i) {
+        if (i != 4 && i != 7 && (date[i] < '0' || date[i] > '9')) {
+            return false;
+        }
+    }
+    const int year = date.substring(0, 4).toInt();
+    const int month = date.substring(5, 7).toInt();
+    const int day = date.substring(8, 10).toInt();
+    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    const int days[] = {31, leap ? 29 : 28, 31, 30, 31, 30,
+                        31, 31, 30, 31, 30, 31};
+    return year >= 1 && month >= 1 && month <= 12 && day >= 1 &&
+           day <= days[month - 1];
+}
+
+void sendBadRequest(const char* message) {
+    webServer.send(400, "application/json",
+                   String("{\"error\":\"") + message + "\"}");
+}
+
+void setupDashboardRoutes() {
+    webServer.on("/", HTTP_GET, [] {
+        webServer.send(200, "text/html; charset=utf-8", dashboardIndexHtml());
+    });
+    webServer.on("/chart.js", HTTP_GET, [] {
+        webServer.send(200, "application/javascript; charset=utf-8",
+                       dashboardChartJs());
+    });
+    webServer.on("/api/status", HTTP_GET, [] {
+        webServer.send(
+            200, "application/json",
+            "{\"flow_rate_lpm\":0,\"today_liters\":0,\"lifetime_liters\":0,"
+            "\"leak_alert\":false,\"uptime_seconds\":0,\"boot_count\":0,"
+            "\"firmware_version\":\"UNVERIFIED\",\"wifi_status\":\"available\","
+            "\"sd_status\":\"unavailable\",\"last_updated\":\"\"}");
+    });
+    webServer.on("/api/history", HTTP_GET, [] {
+        if (webServer.args() != 1 || webServer.argName(0) != "range" ||
+            (webServer.arg(0) != "24h" && webServer.arg(0) != "14d")) {
+            sendBadRequest("range must be 24h or 14d");
+            return;
+        }
+        webServer.send(
+            200, "application/json",
+            "{\"range\":\"" + webServer.arg(0) +
+                "\",\"points\":[],\"daily_totals\":[]}");
+    });
+    webServer.on("/api/day", HTTP_GET, [] {
+        if (webServer.args() != 1 || webServer.argName(0) != "date" ||
+            !validDate(webServer.arg(0))) {
+            sendBadRequest("date must be a valid YYYY-MM-DD date");
+            return;
+        }
+        webServer.send(200, "application/json",
+                       "{\"date\":\"" + webServer.arg(0) +
+                           "\",\"samples\":[],\"total_liters\":0}");
+    });
+    webServer.onNotFound([] {
+        if (webServer.uri().startsWith("/api/")) {
+            webServer.send(404, "application/json", "{\"error\":\"not found\"}");
+        } else {
+            webServer.send(404, "text/plain", "Not found");
+        }
+    });
+}
+
+void networkTask(void*) {
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    if (strlen(WATER_WIFI_SSID) != 0) {
+        WiFi.begin(WATER_WIFI_SSID, WATER_WIFI_PASSWORD);
+    } else {
+        Serial.println("UNVERIFIED: Wi-Fi credentials are not configured");
+    }
+    setupDashboardRoutes();
+    webServer.begin();
+    for (;;) {
+        webServer.handleClient();
+        if (WiFi.status() == WL_CONNECTED && !mdnsStarted) {
+            if (MDNS.begin(WATER_MDNS_HOSTNAME)) {
+                MDNS.addService("http", "tcp", 80);
+                Serial.print("Dashboard IP: ");
+                Serial.println(WiFi.localIP());
+                Serial.print("Dashboard hostname: http://");
+                Serial.print(WATER_MDNS_HOSTNAME);
+                Serial.println(".local/");
+                mdnsStarted = true;
+            } else {
+                Serial.println("UNVERIFIED: mDNS startup failed");
+            }
+        }
+        taskYIELD();
+    }
+}
+}  // namespace
 
 void setup() {
     Serial.begin(115200);
+    Serial.println("ESP32-C3 dashboard network scaffold (UNVERIFIED)");
+    xTaskCreate(networkTask, "water-web", 6144, nullptr, 1, nullptr);
+    startOtaUpdater();
 }
 
-void loop() {
-    Serial.println("Hello from ESP32-C3 SuperMini over USB");
-    delay(1000);
-}
+void loop() { taskYIELD(); }
 
 #else
 
@@ -205,6 +327,14 @@ int main(int argc, char** argv) {
                   << '\n'
                   << "Daily volume (L): " << result.finalState.dailyVolumeLiters
                   << '\n';
+        if (result.dashboardAvailable) {
+            std::cout << "Dashboard preview: "
+                      << (config.outputDirectory / "index.html").string()
+                      << " (serve this directory with python3 -m http.server)\n";
+        } else {
+            std::cout << "Dashboard output error: " << result.dashboardError
+                      << '\n';
+        }
         if (!result.storageAvailable) {
             std::cout << "Storage error: " << result.storageError << '\n';
         }

@@ -24,6 +24,8 @@ Thumbs.db
 
 # Local secrets and configuration
 secrets.h
+/include/secrets.h
+/include/ota_trust.h
 secrets.ini
 .env
 .env.*

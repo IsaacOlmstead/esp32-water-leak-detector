@@ -1,6 +1,7 @@
 #include "simulator.h"
 
 #include "csv_logger.h"
+#include "dashboard.h"
 #include "file_settings_store.h"
 #include "flow_monitor.h"
 #include "leak_detector.h"
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 
@@ -116,6 +118,7 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
     std::uint64_t bootElapsedSeconds = 0;
     double fractionalPulse = 0.0;
     std::size_t sampleIndex = 0;
+    bool leakAlertActive = false;
     while (elapsedSeconds < config.durationSeconds) {
         const auto intervalSeconds = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(
@@ -163,10 +166,19 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
         if (leakEvent == LeakEvent::Started) {
             measurement.leakEvent = "start";
             ++result.leakAlertCount;
+            leakAlertActive = true;
         } else if (leakEvent == LeakEvent::Ended) {
             measurement.leakEvent = "end";
             ++result.leakAlertEndCount;
+            leakAlertActive = false;
         }
+        result.dashboardStatus.flowRateLitersPerMinute =
+            measurement.flowRateLitersPerMinute;
+        result.dashboardStatus.leakAlert = leakAlertActive;
+        result.dashboardStatus.uptimeSeconds = measurement.uptimeSeconds;
+        result.dashboardStatus.lastUpdated = measurement.timestamp == "unavailable"
+                                                 ? std::string{}
+                                                 : measurement.timestamp;
 
         if (sampleIndex == 0) {
             result.minimumFlowRateLitersPerMinute = flowLitersPerMinute;
@@ -231,6 +243,37 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
         }
     }
     result.finalState = monitor.state();
+    result.dashboardStatus.todayLiters = result.finalState.dailyVolumeLiters;
+    result.dashboardStatus.lifetimeLiters = result.finalState.totalVolumeLiters;
+    result.dashboardStatus.bootCount = result.finalState.bootCount;
+    result.dashboardStatus.wifiStatus =
+        config.wifiAvailable ? "available" : "unavailable";
+    result.dashboardStatus.sdStatus =
+        result.storageAvailable ? "available" : "unavailable";
+    try {
+        std::filesystem::create_directories(config.outputDirectory);
+        const DashboardApi dashboard(config.outputDirectory,
+                                     result.dashboardStatus);
+        const std::pair<const char*, std::string> files[] = {
+            {"status.json", dashboard.statusJson()},
+            {"history.json", dashboard.historyJson("14d")},
+            {"history-24h.json", dashboard.historyJson("24h")},
+            {"index.html", dashboardIndexHtml()},
+            {"chart.js", dashboardChartJs()},
+        };
+        for (const auto& file : files) {
+            std::ofstream output(config.outputDirectory / file.first,
+                                 std::ios::binary | std::ios::trunc);
+            output << file.second;
+            if (!output) {
+                throw std::runtime_error(std::string("cannot write dashboard file: ") +
+                                         file.first);
+            }
+        }
+    } catch (const std::exception& error) {
+        result.dashboardAvailable = false;
+        result.dashboardError = error.what();
+    }
     if (config.updateSimulator) {
         result.updateState = config.updateSimulator->state();
         result.updateError = config.updateSimulator->lastError();
