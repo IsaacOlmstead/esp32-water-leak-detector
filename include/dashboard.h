@@ -13,7 +13,6 @@ struct DashboardStatus {
     unsigned long long uptimeSeconds = 0;
     unsigned long long bootCount = 0;
     std::string firmwareVersion = "1.0.0";
-    std::string wifiStatus = "unavailable";
     std::string sdStatus = "unavailable";
     std::string lastUpdated;
 };

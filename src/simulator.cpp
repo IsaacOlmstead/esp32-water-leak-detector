@@ -246,8 +246,6 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
     result.dashboardStatus.todayLiters = result.finalState.dailyVolumeLiters;
     result.dashboardStatus.lifetimeLiters = result.finalState.totalVolumeLiters;
     result.dashboardStatus.bootCount = result.finalState.bootCount;
-    result.dashboardStatus.wifiStatus =
-        config.wifiAvailable ? "available" : "unavailable";
     result.dashboardStatus.sdStatus =
         result.storageAvailable ? "available" : "unavailable";
     try {

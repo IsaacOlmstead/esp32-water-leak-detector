@@ -22,7 +22,6 @@
 namespace {
 WebServer webServer(80);
 bool mdnsStarted = false;
-bool networkStarted = false;
 
 bool validDate(const String& date) {
     if (date.length() != 10 || date[4] != '-' || date[7] != '-') {
@@ -61,7 +60,7 @@ void setupDashboardRoutes() {
             200, "application/json",
             "{\"flow_rate_lpm\":0,\"today_liters\":0,\"lifetime_liters\":0,"
             "\"leak_alert\":false,\"uptime_seconds\":0,\"boot_count\":0,"
-            "\"firmware_version\":\"UNVERIFIED\",\"wifi_status\":\"available\","
+            "\"firmware_version\":\"UNVERIFIED\","
             "\"sd_status\":\"unavailable\",\"last_updated\":\"\"}");
     });
     webServer.on("/api/history", HTTP_GET, [] {

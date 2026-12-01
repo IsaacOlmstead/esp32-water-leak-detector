@@ -118,9 +118,9 @@ separate low-priority task, serves only the public dashboard routes, advertises
 mDNS, and prints its IP/hostname over serial. Its status/history responses
 are placeholders until real clock, SD, and monitor adapters are implemented
 and checked on the board. The dashboard
-HTTP server is not an updater: the release state machine remains simulation
-only, there is no firmware download/install route, and plain HTTP must never
-be used for an update.
+HTTP server is not an updater: firmware checking/installing runs separately,
+there is no firmware download/install route in the web UI or API, and plain
+HTTP must never be used for an update.
 
 Host tests cover state reloads, midnight rollover and daily CSV reconciliation,
 per-boot uptime/boot count, settings validation and persistence, leak
@@ -148,8 +148,10 @@ message reports only the assigned IP and hostname, never the SSID or password.
 The board-side scaffold has not been tested on physical hardware.
 
 All dashboard pages and API responses are public and read-only: they contain no
-passwords, SSIDs, keys, or control actions. Do not add credentials or update
-triggers to them, and do not port-forward the dashboard to the internet.
+Wi-Fi status/details, passwords, SSIDs, keys, or control actions. SD-card
+availability and the last sample time remain visible so you can tell whether
+logging is current. Do not add credentials or update triggers to the dashboard,
+and do not port-forward it to the internet.
 
 ## ESP32-C3 SuperMini wiring proposal — UNVERIFIED
 
@@ -189,7 +191,10 @@ checked, and signature verification is behind `SignatureVerifier`; tests use a
 fake verifier and test data, not a production signing key.
 
 On the C3, a separate low-priority task checks the configured GitHub Releases
-manifest hourly while Wi-Fi is connected. It obtains time using NTP for TLS
+manifest hourly while connected. GitHub Releases is the update channel; the
+updater does not install arbitrary commits from `main`. This keeps updates
+versioned and tied to the exact firmware/manifest assets that were signed.
+It obtains time using NTP for TLS
 certificate checks, accepts HTTPS only (including redirects), verifies a
 signed ECDSA/SHA-256 manifest for `esp32-c3-supermini`, then streams the
 firmware into the inactive OTA partition while computing SHA-256. It selects
@@ -236,11 +241,13 @@ The updater constructs the firmware asset URL from the manifest URL and the
 validated filename. A new image will install automatically at its next hourly
 check; the firmware version must be bumped for subsequent releases.
 
-The client uses a dual-slot OTA partition from the selected board profile.
-Partition size, boot rollback behavior, power-loss recovery, TLS trust-chain
-compatibility, memory use, and actual install/reboot behavior are
-**UNVERIFIED** until built and exercised on the ESP32-C3. Do not rely on OTA as
-the only recovery path before those checks pass.
+The C3 firmware compiles against the selected board profile's dual-slot OTA
+layout. The current build uses 1,080,079 of 1,310,720 bytes (82.4%) in an OTA
+slot, leaving about 225 KiB for future changes. Final size can grow when the
+SD/sensor adapters are added. Boot rollback behavior, power-loss recovery, TLS
+trust-chain compatibility, memory use, and actual install/reboot behavior are
+still **UNVERIFIED** on hardware. Do not rely on OTA as the only recovery path
+before those checks pass.
 
 ## ESP32-C3 SuperMini network scaffold
 
@@ -257,10 +264,11 @@ pio run -e esp32-c3-supermini -t upload
 pio device monitor -e esp32-c3-supermini
 ```
 
-Before attempting hardware tests, create `include/secrets.h` as above. No real
-OTA download/install is available after configuring `include/ota_trust.h` and
-publishing a valid signed release as above. The existing update state machine
-remains a host simulation and is separate from the dashboard web server.
+Before attempting hardware tests, create `include/secrets.h` as above. The
+ESP32 OTA client downloads and installs signed GitHub Release assets once
+`include/ota_trust.h` is configured and a matching release is published. The
+host update state machine remains a separate simulation; neither update
+checking nor installation is exposed through the dashboard web server.
 
 ### Real-board checks still required — UNVERIFIED
 

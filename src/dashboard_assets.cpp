@@ -32,13 +32,13 @@ footer{margin-top:16px;color:var(--muted);font-size:.9rem}
 </div>
 <div class="cards">
  <article class="card"><div class="muted">LIFETIME</div><div id="lifetime" class="value">--</div><div class="muted">liters</div></article>
- <article class="card"><div class="muted">WIFI</div><div id="wifi" class="value">--</div></article>
+ <article class="card"><div class="muted">LAST SAMPLE</div><div id="updated" class="value">--</div></article>
  <article class="card"><div class="muted">SD CARD</div><div id="sd" class="value">--</div></article>
  <article class="card"><div class="muted">UPTIME / BOOT</div><div id="uptime" class="value">--</div></article>
 </div>
 <section><h2>Flow history <select id="range" aria-label="History range"><option value="24h">Last 24 hours</option><option value="14d">Last 14 days</option></select></h2><canvas id="flowChart" aria-label="Water flow history"></canvas></section>
 <section><h2>Daily totals · 14 days</h2><div id="days" class="days"></div></section>
-<footer>Firmware <span id="firmware">--</span> · Last updated <span id="updated">--</span></footer>
+<footer>Firmware <span id="firmware">--</span></footer>
 </main>
 <script src="/chart.js"></script>
 <script>
@@ -50,11 +50,10 @@ async function refresh(){try{
  document.querySelector('#flow').textContent=number(s.flow_rate_lpm,2);
  document.querySelector('#today').textContent=number(s.today_liters);
  document.querySelector('#lifetime').textContent=number(s.lifetime_liters);
- document.querySelector('#wifi').textContent=s.wifi_status;
+ document.querySelector('#updated').textContent=s.last_updated||'not available';
  document.querySelector('#sd').textContent=s.sd_status;
  document.querySelector('#uptime').textContent=number(s.uptime_seconds,0)+'s / '+number(s.boot_count,0);
  document.querySelector('#firmware').textContent=s.firmware_version;
- document.querySelector('#updated').textContent=s.last_updated||'not available';
  const b=document.querySelector('#banner'); b.className='banner'+(s.leak_alert?' alert':s.flow_rate_lpm>0?' flowing':'');
  b.textContent=s.leak_alert?'LEAK ALERT — sustained flow detected':s.flow_rate_lpm>0?'FLOWING — water use detected':'NORMAL — no flow detected';
  WaterChart.draw(document.querySelector('#flowChart'),h.points||[]);

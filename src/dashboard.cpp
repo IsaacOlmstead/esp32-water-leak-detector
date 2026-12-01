@@ -210,7 +210,6 @@ std::string DashboardApi::statusJson() const {
            << ",\"uptime_seconds\":" << status_.uptimeSeconds
            << ",\"boot_count\":" << status_.bootCount
            << ",\"firmware_version\":" << jsonString(status_.firmwareVersion)
-           << ",\"wifi_status\":" << jsonString(status_.wifiStatus)
            << ",\"sd_status\":" << jsonString(status_.sdStatus)
            << ",\"last_updated\":" << jsonString(status_.lastUpdated) << '}';
     return output.str();

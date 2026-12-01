@@ -228,7 +228,10 @@ bool verifyManifestSignature(const ReleaseManifest& manifest, String& error) {
         &publicKey,
         reinterpret_cast<const unsigned char*>(WATER_OTA_PUBLIC_KEY_PEM),
         std::strlen(WATER_OTA_PUBLIC_KEY_PEM) + 1);
-    if (parseResult != 0 || !mbedtls_pk_can_do(&publicKey, MBEDTLS_PK_ECDSA)) {
+    if (parseResult != 0 ||
+        !mbedtls_pk_can_do_psa(
+            &publicKey, MBEDTLS_PK_ALG_ECDSA(PSA_ALG_SHA_256),
+            PSA_KEY_USAGE_VERIFY_HASH)) {
         mbedtls_pk_free(&publicKey);
         error = "OTA public key must be a valid ECDSA PEM key";
         return false;

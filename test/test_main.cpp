@@ -244,15 +244,15 @@ void testDashboardDataApiAndPrivacy() {
     status.uptimeSeconds = 120;
     status.bootCount = 2;
     status.firmwareVersion = "1.2.3";
-    status.wifiStatus = "available";
     status.sdStatus = "available";
     status.lastUpdated = "2026-12-01T00:00:10+00:00";
     DashboardApi api(directory.path(), status);
 
     const std::string statusJson = api.statusJson();
     require(statusJson.find("\"flow_rate_lpm\":4") != std::string::npos &&
-                statusJson.find("\"wifi_status\":\"available\"") !=
-                    std::string::npos,
+                statusJson.find("\"sd_status\":\"available\"") !=
+                    std::string::npos &&
+                statusJson.find("wifi") == std::string::npos,
             "status API exposes required public monitor state");
     const std::string history24 = api.historyJson("24h");
     const std::string history14 = api.historyJson("14d");
@@ -320,13 +320,21 @@ void testDashboardDataApiAndPrivacy() {
         {"POST", "/api/status", ""},
     };
     const std::regex credentialField(
-        R"regex("(password|passwd|secret|token|credential|ssid|api[_-]?key|private[_-]?key|authorization)"\s*:)regex",
+        R"regex("(password|passwd|secret|token|credential|ssid|wi.?fi|wireless|api[_-]?key|private[_-]?key|authorization)"\s*:)regex",
         std::regex_constants::icase);
     for (const auto& request : requests) {
         const DashboardResponse response = api.handle(request);
+        require(request.path.rfind("/api/", 0) == 0,
+                "privacy check covers only API responses");
         require(!std::regex_search(response.body, credentialField),
                 "API response must not contain credential-like fields");
     }
+    const std::string dashboardHtml = dashboardIndexHtml();
+    const std::regex privateUiTerms(
+        R"regex(wi.?fi|wireless|ssid|password|passwd|secret|api[_-]?key|private[_-]?key)regex",
+        std::regex_constants::icase);
+    require(!std::regex_search(dashboardHtml, privateUiTerms),
+            "dashboard UI must not expose Wi-Fi details or credentials");
     require(api.handle({"POST", "/api/status", ""}).statusCode == 405,
             "dashboard API rejects non-GET methods");
     require(api.handle({"GET", "/api/history", "range=24h&admin=true"})

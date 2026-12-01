@@ -26,6 +26,7 @@ Thumbs.db
 secrets.h
 /include/secrets.h
 /include/ota_trust.h
+/ota-signing-private.pem
 secrets.ini
 .env
 .env.*
