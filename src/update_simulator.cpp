@@ -225,15 +225,18 @@ UpdateSimulator::UpdateSimulator(std::string boardName,
                                const SignatureVerifier& verifier,
                                std::uint64_t checkIntervalSeconds,
                                std::uint64_t confirmationSeconds,
-                               std::size_t downloadChunkBytes)
+                               std::size_t downloadChunkBytes,
+                               std::uint64_t maximumFirmwareBytes)
     : boardName_(std::move(boardName)),
       currentVersion_(std::move(currentVersion)),
       verifier_(verifier),
       checkIntervalSeconds_(checkIntervalSeconds),
       confirmationSeconds_(confirmationSeconds),
-      downloadChunkBytes_(downloadChunkBytes) {
+      downloadChunkBytes_(downloadChunkBytes),
+      maximumFirmwareBytes_(maximumFirmwareBytes) {
     if (boardName_.empty() || checkIntervalSeconds_ == 0 ||
-        confirmationSeconds_ == 0 || downloadChunkBytes_ == 0) {
+        confirmationSeconds_ == 0 || downloadChunkBytes_ == 0 ||
+        maximumFirmwareBytes_ == 0) {
         throw std::invalid_argument("invalid simulated update configuration");
     }
     (void)isNewerVersion(currentVersion_, "0.0.0");
@@ -241,10 +244,12 @@ UpdateSimulator::UpdateSimulator(std::string boardName,
 
 void UpdateSimulator::configureRelease(
     std::string manifestText, std::vector<std::uint8_t> firmware,
-    std::optional<std::size_t> interruptAfterBytes) {
+    std::optional<std::size_t> interruptAfterBytes,
+    SimulatedUpdateFailure failure) {
     manifestText_ = std::move(manifestText);
     releaseFirmware_ = std::move(firmware);
     interruptAfterBytes_ = interruptAfterBytes;
+    injectedFailure_ = failure;
     manifest_.reset();
     downloadedFirmware_.clear();
     state_ = UpdateState::Idle;
@@ -266,6 +271,7 @@ void UpdateSimulator::reject(std::uint64_t simulatedSeconds,
 void UpdateSimulator::tick(std::uint64_t simulatedSeconds, bool wifiAvailable,
                            bool storageStarted, bool sensorStarted,
                            bool mainLoopRunning) {
+    (void)storageStarted;
     switch (state_) {
         case UpdateState::Idle:
             if (nextCheckSeconds_.has_value() &&
@@ -297,6 +303,22 @@ void UpdateSimulator::tick(std::uint64_t simulatedSeconds, bool wifiAvailable,
                            "release is not newer than the running firmware");
                     return;
                 }
+                if (manifest_->size > maximumFirmwareBytes_) {
+                    reject(simulatedSeconds,
+                           "firmware exceeds the target OTA partition size");
+                    return;
+                }
+                if (releaseFirmware_.size() > manifest_->size) {
+                    reject(simulatedSeconds,
+                           "firmware download exceeds the manifest size");
+                    return;
+                }
+                if (!verifier_.verify(manifestSignedPayload(*manifest_),
+                                      manifest_->signature)) {
+                    reject(simulatedSeconds,
+                           "manifest signature verification failed");
+                    return;
+                }
             } catch (const std::exception& error) {
                 reject(simulatedSeconds, error.what());
                 return;
@@ -313,6 +335,11 @@ void UpdateSimulator::tick(std::uint64_t simulatedSeconds, bool wifiAvailable,
             if (interruptAfterBytes_.has_value() &&
                 downloadedFirmware_.size() >= *interruptAfterBytes_) {
                 reject(simulatedSeconds, "simulated download interrupted");
+                return;
+            }
+            if (injectedFailure_ == SimulatedUpdateFailure::FlashWrite &&
+                !downloadedFirmware_.empty()) {
+                reject(simulatedSeconds, "simulated firmware flash write failed");
                 return;
             }
             const std::size_t remaining =
@@ -348,9 +375,8 @@ void UpdateSimulator::tick(std::uint64_t simulatedSeconds, bool wifiAvailable,
                 reject(simulatedSeconds, "firmware SHA-256 mismatch");
                 return;
             }
-            if (!verifier_.verify(manifestSignedPayload(*manifest_),
-                                  manifest_->signature)) {
-                reject(simulatedSeconds, "manifest signature verification failed");
+            if (injectedFailure_ == SimulatedUpdateFailure::Finalize) {
+                reject(simulatedSeconds, "simulated OTA finalization failed");
                 return;
             }
             lastPendingTickSeconds_ = simulatedSeconds;
@@ -359,10 +385,10 @@ void UpdateSimulator::tick(std::uint64_t simulatedSeconds, bool wifiAvailable,
             return;
 
         case UpdateState::InstalledPendingConfirm:
-            if (!storageStarted || !sensorStarted) {
+            if (!sensorStarted) {
                 state_ = UpdateState::RolledBack;
                 lastError_ =
-                    "monitoring startup failed; simulated rollback selected";
+                    "sensor startup failed; simulated rollback selected";
                 return;
             }
             if (lastPendingTickSeconds_.has_value() &&
