@@ -3,8 +3,10 @@
 #include "dashboard.h"
 #include "file_settings_store.h"
 #include "flow_monitor.h"
+#include "flow_sensor_status.h"
 #include "hardware_interfaces.h"
 #include "leak_detector.h"
+#include "ota_startup_validation.h"
 #include "pressure_sensor.h"
 #include "pulse_width_filter.h"
 #include "sd_csv_api.h"
@@ -1275,6 +1277,13 @@ void testLeakAlertBehavior() {
                 "normal use below threshold does not alert");
     }
 
+    LeakDetector noFlowSensor(settings);
+    for (std::uint64_t start = 0; start < 3 * 3600; start += 60) {
+        require(noFlowSensor.update(0.0, start, start + 60) ==
+                    LeakEvent::None,
+                "zero pulses from an absent flow sensor never trigger a leak");
+    }
+
     LeakDetector trickle(settings);
     LeakEvent event = LeakEvent::None;
     for (std::uint64_t start = 0; start < 3 * 3600; start += 60) {
@@ -1319,6 +1328,22 @@ void testLeakAlertBehavior() {
     }
     require(event == LeakEvent::Started,
             "flow after a long gap must qualify for a fresh full duration");
+}
+
+void testStartupAndFlowSensorStatus() {
+    require(!otaStartupReady(true, true, true, false),
+            "OTA confirmation waits for one completed monitoring cycle");
+    const bool pressureFault = true;
+    require(pressureFault && otaStartupReady(true, true, true, true),
+            "pressure faults do not block confirmation after a completed cycle");
+    require(!otaStartupReady(true, false, true, true) &&
+                !otaStartupReady(true, true, false, true),
+            "OTA confirmation still requires network and monitor task startup");
+    require(flowSensorStatus(false, false) == FlowSensorStatus::Unavailable &&
+                flowSensorStatus(true, false) ==
+                    FlowSensorStatus::NotDetected &&
+                flowSensorStatus(true, true) == FlowSensorStatus::Detected,
+            "flow status distinguishes unavailable, not detected, and detected");
 }
 
 void testSimulatorLeakMidnightAndPulseDeadband() {
@@ -1525,6 +1550,8 @@ int main() {
          testSettingsImportAndTransactionalWrite},
         {"settings store and hardware interfaces",
          testSettingsStoreAndInterfaces},
+        {"OTA startup cycle and absent flow sensor safety",
+         testStartupAndFlowSensorStatus},
         {"leak alert timing and gaps", testLeakAlertBehavior},
         {"simulated leak midnight and pulse deadband",
          testSimulatorLeakMidnightAndPulseDeadband},

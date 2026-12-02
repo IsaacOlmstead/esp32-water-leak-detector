@@ -25,6 +25,24 @@ connect an uncertain signal to a GPIO pin.
   common ground, and a supported FAT-formatted card. Do not permit automatic
   formatting; the firmware must not format the card.
 
+## First power-on with nothing connected
+
+After private Wi-Fi credentials are configured, power only the ESP32-C3
+SuperMini over USB. Leave the flowmeter, pressure sensor, and SD card
+disconnected.
+
+- [ ] PASS  [ ] FAIL — Confirm it boots without a crash or repeated reboot.
+- [ ] PASS  [ ] FAIL — Open the dashboard and confirm flow is reported as
+  `not_detected` / no pulses, pressure reports a fault when its voltage is
+  outside the supported range, and SD reports unavailable. No leak alert
+  should appear with no flow pulses.
+- [ ] PASS  [ ] FAIL — Confirm uptime continues increasing and the boot count
+  remains stable while the dashboard refreshes. The monitor must continue
+  despite the missing peripherals.
+- [ ] PASS  [ ] FAIL — If the disconnected pressure ADC happens to show an
+  in-range value, mark this check failed: an unconnected ADC can float, so an
+  in-range voltage alone does not prove a pressure sensor is attached.
+
 ## Powered functional checks
 
 - [ ] PASS  [ ] FAIL — Start with the primary Wi-Fi network available. Confirm

@@ -106,7 +106,7 @@ public:
     bool begin(std::uint32_t minimumPulseWidthMicros) override {
         if (!started_) {
             minimumPulseWidthMicros_ = minimumPulseWidthMicros;
-            pinMode(HardwarePins::kFlowSensorPin, INPUT);
+            pinMode(HardwarePins::kFlowSensorPin, INPUT_PULLUP);
             attachInterruptArg(HardwarePins::kFlowSensorPin, onPulse, this,
                                CHANGE);
             started_ = true;

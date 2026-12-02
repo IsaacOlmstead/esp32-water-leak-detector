@@ -15,9 +15,11 @@
 #include "config.h"
 #include "dashboard_assets.h"
 #include "esp32_adapters.h"
+#include "flow_sensor_status.h"
 #include "flow_monitor.h"
 #include "leak_detector.h"
 #include "ota_updater.h"
+#include "ota_startup_validation.h"
 #include "pressure_sensor.h"
 #include "sd_csv_api.h"
 #include "wifi_failover.h"
@@ -79,7 +81,6 @@ struct RuntimeStatus {
 struct MonitorContext {
     MonitorSettings settings;
     PersistedState initialState;
-    bool sensorReady = false;
 };
 
 WebServer webServer(80);
@@ -87,8 +88,9 @@ bool mdnsStarted = false;
 std::atomic<bool> sdMounted{false};
 std::atomic<bool> sdLoggingDegraded{false};
 std::atomic<bool> sensorReady{false};
+std::atomic<bool> flowPulseObserved{false};
 std::atomic<bool> networkTaskReady{false};
-std::atomic<bool> monitorTaskReady{false};
+std::atomic<bool> monitorCycleCompleted{false};
 std::atomic<WifiPublicStatus> wifiStatus{WifiPublicStatus::WaitingForPrimary};
 RuntimeStatus runtimeStatus;
 MonitorContext monitorContext;
@@ -269,16 +271,24 @@ void monitorTask(void*) {
     std::uint64_t lastPersistedUptime = 0;
     std::string lastPersistAttemptDate = monitor.state().localDate;
     TickType_t lastWake = xTaskGetTickCount();
-    monitorTaskReady.store(true, std::memory_order_release);
+    bool firstCycle = true;
 
     for (;;) {
-        vTaskDelayUntil(&lastWake,
-                        pdMS_TO_TICKS(settings.sampleIntervalSeconds * 1000U));
+        if (!firstCycle) {
+            vTaskDelayUntil(
+                &lastWake,
+                pdMS_TO_TICKS(settings.sampleIntervalSeconds * 1000U));
+        }
+        firstCycle = false;
         const std::uint64_t uptimeSeconds = clock.uptimeSeconds();
         const auto utcTimeSeconds = clock.utcTimeSeconds();
+        const std::uint64_t pulseCount = pulseCounter.takePulseCount();
+        if (pulseCount != 0) {
+            flowPulseObserved.store(true, std::memory_order_release);
+        }
         Measurement measurement = monitor.recordSample(
-            pulseCounter.takePulseCount(), settings.sampleIntervalSeconds,
-            utcTimeSeconds, uptimeSeconds,
+            pulseCount, settings.sampleIntervalSeconds, utcTimeSeconds,
+            uptimeSeconds,
             WiFi.status() == WL_CONNECTED,
             sensorReady.load(std::memory_order_relaxed)
                 ? std::string{}
@@ -332,6 +342,7 @@ void monitorTask(void*) {
                 Serial.println("NVS monitor state save failed");
             }
         }
+        monitorCycleCompleted.store(true, std::memory_order_release);
     }
 }
 
@@ -550,13 +561,21 @@ void setupDashboardRoutes() {
                 "\",\"wifi_status\":\"";
         body += wifiPublicStatusText(
             wifiStatus.load(std::memory_order_relaxed));
+        const FlowSensorStatus flowStatus = flowSensorStatus(
+            sensorReady.load(std::memory_order_relaxed),
+            flowPulseObserved.load(std::memory_order_relaxed));
         body += "\",\"sensor_status\":\"";
-        body += sensorReady.load(std::memory_order_relaxed) ? "configured"
-                                                            : "unavailable";
+        body += flowStatus == FlowSensorStatus::Unavailable
+                    ? "unavailable"
+                    : flowStatus == FlowSensorStatus::NotDetected
+                          ? "not_detected"
+                          : "detected";
         body += "\",\"sensor_error\":\"";
-        body += sensorReady.load(std::memory_order_relaxed)
-                    ? ""
-                    : "Check the flow-sensor signal and configured input.";
+        body += flowStatus == FlowSensorStatus::Unavailable
+                    ? "Flow input could not be initialized; check GPIO10 wiring."
+                    : flowStatus == FlowSensorStatus::NotDetected
+                          ? "No flow pulses detected yet; run water to verify the sensor."
+                          : "";
         body += "\",\"sd_status\":\"";
         body += mounted ? (degraded ? "degraded" : "mounted")
                         : "unavailable";
@@ -804,11 +823,10 @@ void setup() {
     monitorContext.settings.validate();
     monitorContext.initialState = loadPersistedState();
     PulseCounter& pulseCounter = esp32PulseCounter();
-    monitorContext.sensorReady =
+    const bool flowInputReady =
         pulseCounter.begin(monitorContext.settings.minimumPulseWidthMicros);
-    sensorReady.store(monitorContext.sensorReady,
-                      std::memory_order_relaxed);
-    if (!monitorContext.sensorReady) {
+    sensorReady.store(flowInputReady, std::memory_order_relaxed);
+    if (!flowInputReady) {
         Serial.print("Flow sensor input unavailable: ");
         Serial.println(pulseCounter.lastError().c_str());
     }
@@ -839,15 +857,18 @@ void setup() {
     }
     const std::uint32_t startupCheckStarted = millis();
     while (networkStarted && monitorStarted &&
-           (!networkTaskReady.load(std::memory_order_acquire) ||
-            !monitorTaskReady.load(std::memory_order_acquire)) &&
+           !otaStartupReady(
+               networkStarted,
+               networkTaskReady.load(std::memory_order_acquire),
+               monitorStarted,
+               monitorCycleCompleted.load(std::memory_order_acquire)) &&
            millis() - startupCheckStarted < 5000U) {
         delay(10);
     }
-    const bool bootValidated = validateOtaBoot(
-        networkStarted && monitorStarted &&
-        networkTaskReady.load(std::memory_order_acquire) &&
-        monitorTaskReady.load(std::memory_order_acquire));
+    const bool bootValidated = validateOtaBoot(otaStartupReady(
+        networkStarted, networkTaskReady.load(std::memory_order_acquire),
+        monitorStarted,
+        monitorCycleCompleted.load(std::memory_order_acquire)));
 
     if (bootValidated && !startOtaUpdater()) {
         setOtaStatus(OtaPublicStatus::Failed, OtaPublicError::ServiceStart);

@@ -8,6 +8,50 @@ configured public key and a published signed manifest/firmware. All board,
 sensor, SD-module, and OTA-install behavior remains **UNVERIFIED** until tested
 on the actual hardware.
 
+## Fresh checkout: private setup
+
+1. Make a private credentials header and fill in `WATER_WIFI_SSID`,
+   `WATER_WIFI_PASSWORD`, and `WATER_WIFI_BACKUP_PASSWORD`. The example sets
+   the backup SSID to `J&J`; its password belongs only in the ignored local
+   header.
+
+   ```sh
+   cp include/secrets.example.h include/secrets.h
+   ```
+
+2. Generate a storage API token and put the generated output in the
+   `WATER_STORAGE_API_TOKEN` definition in `include/secrets.h`:
+
+   ```sh
+   openssl rand -hex 24
+   ```
+
+   Keep the output private. It protects daily-history reads and SD CSV
+   import/export via the `X-Storage-Token` request header; the dashboard has no
+   token-entry field. An empty value disables those routes.
+
+3. Keep the OTA signing private key outside the repository. Create the keypair
+   in a private directory, then copy the tracked trust example to the ignored
+   local trust header:
+
+   ```sh
+   mkdir -p "$HOME/.config/water-monitor/ota"
+   chmod 700 "$HOME/.config/water-monitor/ota"
+   openssl ecparam -name prime256v1 -genkey -noout \
+     -out "$HOME/.config/water-monitor/ota/ota-signing-private.pem"
+   openssl pkey \
+     -in "$HOME/.config/water-monitor/ota/ota-signing-private.pem" \
+     -pubout -out "$HOME/.config/water-monitor/ota/ota-signing-public.pem"
+   cp include/ota_trust.example.h include/ota_trust.h
+   ```
+
+   Copy the public key into `WATER_OTA_PUBLIC_KEY_PEM` in `include/ota_trust.h`.
+   The example already supplies the current HTTPS root CA; verify it matches
+   your release host. Never copy the private key into the repository. OTA
+   checking/installing stays disabled until the local `ota_trust.h` contains
+   a nonempty signing public key and root CA. A clean checkout with only
+   example headers still builds, but cannot install OTA releases.
+
 ## Host build and tests
 
 Requirements: a C++17 compiler and CMake.
@@ -222,6 +266,12 @@ and module pin labels before connecting power:
 | SD CS | GPIO7 | SPI chip select |
 | SD VCC / GND | Verify module labels | The HiLetgo 3-01-0038 board's supply and logic-level behavior are **UNVERIFIED**. Confirm its documentation and voltage requirements; share ground with the ESP32. |
 | Sensor grounds | GND | Common ground is required for signal references. |
+| Wi-Fi | Onboard 2.4 GHz radio | No external GPIO pin assignment. Credentials are configured privately in `include/secrets.h`. |
+
+All GPIO assignments in the table are centralized in `include/config.h`.
+GPIO2/8/9 (strapping pins) and GPIO18/19 (USB pins) are not assigned to
+peripherals. Wi-Fi uses the board's built-in radio and does not consume an
+external GPIO.
 
 The GREDIA GR-108 listing gives 330 pulses/L as a starting calibration; it is
 marked **UNCALIBRATED** and is configurable through the existing
@@ -257,27 +307,20 @@ the new image and restarts only after the declared size, digest, signature,
 board, version, and target-partition checks pass. Firmware downloads must have
 an exact `Content-Length` matching the signed manifest. The ESP32-C3 Arduino
 framework configuration enables application rollback; startup defers its
-default auto-confirm hook, starts the dashboard and monitoring tasks, and
-explicitly confirms a pending image only after both tasks start. Failed startup
-validation requests rollback. Task startup does not detect a disconnected or
-miswired physical flow sensor. The update task is not exposed through
+default auto-confirm hook and confirms a pending image only after the network
+service is ready and the monitoring task completes a full sample cycle.
+Pressure faults and unavailable SD storage do not block confirmation; a failed
+task start or incomplete monitoring cycle preserves rollback. A completed
+cycle does not prove that the physical flow sensor is connected: the dashboard
+reports no pulses until it observes them. The updater is not exposed through
 the dashboard and does not use plain HTTP.
 
 OTA is disabled in a clean checkout because the example trust header has no
-signing public key. A local ignored `include/ota_trust.h` must contain the
-public key and HTTPS root CA, and the matching signed release assets must be
-available. No signing private key is included. Create a local trust
-configuration and an ECDSA P-256 signing key:
+signing public key. Follow the [fresh-checkout setup](#fresh-checkout-private-setup)
+to create the ignored local trust header and keep the ECDSA P-256 private key
+outside the repository. Matching signed release assets must also be available.
 
-```sh
-cp include/ota_trust.example.h include/ota_trust.h
-openssl ecparam -name prime256v1 -genkey -noout -out ota-signing-private.pem
-openssl pkey -in ota-signing-private.pem -pubout -out ota-signing-public.pem
-```
-
-Copy the contents of `ota-signing-public.pem` into the
-`WATER_OTA_PUBLIC_KEY_PEM` raw string in the ignored `include/ota_trust.h`.
-Keep `ota-signing-private.pem` offline and do not commit it. The example uses
+The example uses
 the repository's HTTPS `latest/download/esp32-c3-supermini.manifest` path and
 a DigiCert root CA; update those trust settings if you host releases elsewhere.
 Set `WATER_FIRMWARE_VERSION` to the version built into each firmware image.
@@ -296,7 +339,7 @@ sha256=<lowercase SHA-256 of water-monitor-c3.bin>
 ```
 
 Sign the payload with the offline private key using
-`openssl dgst -sha256 -sign ota-signing-private.pem -out signature.der payload`.
+`openssl dgst -sha256 -sign "$HOME/.config/water-monitor/ota/ota-signing-private.pem" -out signature.der payload`.
 Put the DER signature's lowercase hexadecimal encoding in the manifest as
 `signature=<hex>`. Upload the manifest named
 `esp32-c3-supermini.manifest` and the firmware file to the same GitHub release.

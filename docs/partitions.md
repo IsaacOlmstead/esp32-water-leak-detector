@@ -27,8 +27,8 @@ removable SD card.
 The firmware updater uses ESP-IDF to select the next OTA app partition, checks
 the signed manifest size against that partition's actual size, and installs
 only into the non-running slot. The native update simulator uses the same
-`0x1F0000` slot limit. The verified ESP32-C3 `.bin` is 1,609,216 bytes
-(79.21% of a slot), leaving 422,400 bytes free (20.79%). The release manifest
+`0x1F0000` slot limit. The current ESP32-C3 `.bin` is 1,616,864 bytes
+(79.59% of a slot), leaving 414,752 bytes free (20.41%). The release manifest
 must contain the exact generated `.bin` byte count.
 
 Devices already running the previous partition layout cannot resize their

@@ -28,7 +28,7 @@ footer{margin-top:16px;color:var(--muted);font-size:.9rem}
 <header><h1>Barn water monitor</h1><small>Live dashboard · refreshes every 15 seconds</small></header>
 <div id="banner" class="banner">Connecting to monitor…</div>
 <div class="hero">
- <article class="card"><div class="muted">CURRENT FLOW</div><div id="flow" class="value">--</div><div class="muted">liters per minute</div></article>
+ <article class="card"><div class="muted">CURRENT FLOW</div><div id="flow" class="value">--</div><div class="muted">liters per minute</div><small id="flowSensorState" role="status"></small></article>
  <article class="card"><div class="muted">PRESSURE</div><div id="pressure" class="value">--</div><div class="muted">PSI</div><small id="pressureError" role="status"></small></article>
  <article class="card"><div class="muted">TODAY'S TOTAL</div><div id="today" class="value">--</div><div class="muted">liters</div></article>
 </div>
@@ -52,6 +52,7 @@ async function refresh(){try{
  const range=document.querySelector('#range').value;
  const [s,h]=await Promise.all([getData('/api/status','/status.json'),getData('/api/history?range='+range,range==='24h'?'/history-24h.json':'/history.json')]);
  document.querySelector('#flow').textContent=number(s.flow_rate_lpm,2);
+ document.querySelector('#flowSensorState').textContent=s.sensor_error||(s.sensor_status==='not_detected'?'No pulses yet — sensor presence unconfirmed':s.sensor_status==='detected'?'Flow pulses detected since startup':'');
  document.querySelector('#pressure').textContent=s.pressure_status==='fault'?'FAULT':s.pressure_psi===null?'--':number(s.pressure_psi,1);
  document.querySelector('#pressureError').textContent=s.pressure_error||'';
  document.querySelector('#today').textContent=number(s.today_liters);
@@ -64,8 +65,8 @@ async function refresh(){try{
  document.querySelector('#otaError').textContent=s.ota_error||'';
  document.querySelector('#uptime').textContent=number(s.uptime_seconds,0)+'s / '+number(s.boot_count,0);
  document.querySelector('#firmware').textContent=s.firmware_version;
- const b=document.querySelector('#banner'); b.className='banner'+(s.sensor_status==='unavailable'||s.pressure_status==='fault'?' alert':s.leak_alert?' alert':s.flow_rate_lpm>0?' flowing':'');
- b.textContent=s.sensor_status==='unavailable'?'FLOW INPUT UNAVAILABLE — check sensor wiring':s.pressure_status==='fault'?'PRESSURE SENSOR FAULT — check sensor and divider wiring':s.leak_alert?'LEAK ALERT — sustained flow detected':s.flow_rate_lpm>0?'FLOWING — water use detected':'NORMAL — no flow detected';
+ const b=document.querySelector('#banner'); b.className='banner'+(s.sensor_status==='unavailable'||s.sensor_status==='not_detected'||s.pressure_status==='fault'?' alert':s.leak_alert?' alert':s.flow_rate_lpm>0?' flowing':'');
+ b.textContent=s.sensor_status==='unavailable'?'FLOW INPUT UNAVAILABLE — check sensor wiring':s.sensor_status==='not_detected'?'NO FLOW PULSES DETECTED — run water to verify the flow sensor':s.pressure_status==='fault'?'PRESSURE SENSOR FAULT — check sensor and divider wiring':s.leak_alert?'LEAK ALERT — sustained flow detected':s.flow_rate_lpm>0?'FLOWING — water use detected':'NORMAL — no flow detected';
  WaterChart.draw(document.querySelector('#flowChart'),h.points||[]);
  document.querySelector('#days').innerHTML=(h.daily_totals||[]).map(d=>'<div class="day">'+d.date+'<b>'+number(d.volume_l)+ ' L</b></div>').join('');
  }catch(_){document.querySelector('#banner').textContent='Monitor unavailable — retrying';}}
