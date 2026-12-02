@@ -1,24 +1,23 @@
 #include "file_settings_store.h"
 
+#include "file_safety.h"
+
 #include <charconv>
 #include <cmath>
-#include <fstream>
 #include <iomanip>
 #include <locale>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <unordered_set>
 #include <utility>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 namespace {
+constexpr const char* kSettingsHeader =
+    "# Water monitor settings, version 1";
+constexpr std::size_t kMaxSettingsFileBytes = 4096;
+
 std::string trim(const std::string& value) {
     const std::size_t first = value.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) {
@@ -53,20 +52,6 @@ Integer parseInteger(const std::string& value, const std::string& key) {
     return parsed;
 }
 
-std::error_code replaceFile(const std::filesystem::path& source,
-                            const std::filesystem::path& destination) {
-#ifdef _WIN32
-    if (!MoveFileExW(source.c_str(), destination.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        return {static_cast<int>(GetLastError()), std::system_category()};
-    }
-    return {};
-#else
-    std::error_code error;
-    std::filesystem::rename(source, destination, error);
-    return error;
-#endif
-}
 }  // namespace
 
 FileSettingsStore::FileSettingsStore(std::filesystem::path file)
@@ -83,15 +68,27 @@ MonitorSettings FileSettingsStore::load(const MonitorSettings& defaults) const {
         return defaults;
     }
 
-    std::ifstream input(file_);
-    if (!input) {
-        throw std::runtime_error("cannot open settings file: " + file_.string());
-    }
+    const std::string contents = file_safety::readBounded(
+        file_, kMaxSettingsFileBytes, "settings file");
+    std::istringstream input(contents);
 
     MonitorSettings settings = defaults;
     std::unordered_set<std::string> seenKeys;
     std::string line;
     std::size_t lineNumber = 0;
+    if (!std::getline(input, line)) {
+        throw std::runtime_error("settings file is invalid: " +
+                                 file_.string());
+    }
+    if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+    }
+    if (line != kSettingsHeader) {
+        throw std::runtime_error(
+            "settings file has an unsupported format or version: " +
+            file_.string());
+    }
+    lineNumber = 1;
     while (std::getline(input, line)) {
         ++lineNumber;
         const std::string cleanLine = trim(line);
@@ -136,63 +133,50 @@ MonitorSettings FileSettingsStore::load(const MonitorSettings& defaults) const {
         }
     }
 
+    static const std::unordered_set<std::string> requiredKeys = {
+        "pulses_per_liter",
+        "frequency_offset_hz",
+        "minimum_pulse_width_us",
+        "sample_interval_seconds",
+        "local_utc_offset_minutes",
+        "leak_min_flow_lpm",
+        "leak_continuous_hours",
+        "leak_max_gap_minutes",
+    };
+    if (seenKeys != requiredKeys) {
+        throw std::runtime_error("settings file is missing required fields: " +
+                                 file_.string());
+    }
+    if (input.bad()) {
+        throw std::runtime_error("cannot read settings file: " +
+                                 file_.string());
+    }
     settings.validate();
     return settings;
 }
 
 void FileSettingsStore::save(const MonitorSettings& settings) const {
     settings.validate();
-    if (!file_.parent_path().empty()) {
-        std::error_code directoryError;
-        std::filesystem::create_directories(file_.parent_path(), directoryError);
-        if (directoryError) {
-            throw std::runtime_error("cannot create settings directory: " +
-                                     directoryError.message());
-        }
+    std::ostringstream output;
+    output.imbue(std::locale::classic());
+    output << kSettingsHeader << '\n' << std::setprecision(17)
+           << "pulses_per_liter=" << settings.pulsesPerLiter << '\n'
+           << "frequency_offset_hz=";
+    if (settings.frequencyOffsetHz.has_value()) {
+        output << *settings.frequencyOffsetHz;
+    } else {
+        output << "none";
     }
-
-    std::filesystem::path temporary = file_;
-    temporary += ".tmp";
-    {
-        std::ofstream output(temporary, std::ios::out | std::ios::trunc);
-        if (!output) {
-            throw std::runtime_error("cannot open temporary settings file: " +
-                                     temporary.string());
-        }
-        output.imbue(std::locale::classic());
-        output << "# Water monitor settings, version 1\n"
-               << std::setprecision(17)
-               << "pulses_per_liter=" << settings.pulsesPerLiter << '\n'
-               << "frequency_offset_hz=";
-        if (settings.frequencyOffsetHz.has_value()) {
-            output << *settings.frequencyOffsetHz;
-        } else {
-            output << "none";
-        }
-        output << '\n'
-               << "minimum_pulse_width_us="
-               << settings.minimumPulseWidthMicros << '\n'
-               << "sample_interval_seconds=" << settings.sampleIntervalSeconds
-               << '\n'
-               << "local_utc_offset_minutes=" << settings.localUtcOffsetMinutes
-               << '\n'
-               << "leak_min_flow_lpm="
-               << settings.leakMinFlowLitersPerMinute << '\n'
-               << "leak_continuous_hours=" << settings.leakContinuousHours
-               << '\n'
-               << "leak_max_gap_minutes=" << settings.leakMaxGapMinutes << '\n';
-        output.flush();
-        if (!output) {
-            throw std::runtime_error("failed while writing settings file: " +
-                                     temporary.string());
-        }
-    }
-
-    const std::error_code renameError = replaceFile(temporary, file_);
-    if (renameError) {
-        std::error_code cleanupError;
-        std::filesystem::remove(temporary, cleanupError);
-        throw std::runtime_error("cannot replace settings file: " +
-                                 renameError.message());
-    }
+    output << '\n'
+           << "minimum_pulse_width_us=" << settings.minimumPulseWidthMicros
+           << '\n'
+           << "sample_interval_seconds=" << settings.sampleIntervalSeconds
+           << '\n'
+           << "local_utc_offset_minutes=" << settings.localUtcOffsetMinutes
+           << '\n'
+           << "leak_min_flow_lpm=" << settings.leakMinFlowLitersPerMinute
+           << '\n'
+           << "leak_continuous_hours=" << settings.leakContinuousHours << '\n'
+           << "leak_max_gap_minutes=" << settings.leakMaxGapMinutes << '\n';
+    file_safety::writeAtomically(file_, output.str(), "settings file");
 }

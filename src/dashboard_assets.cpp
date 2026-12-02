@@ -14,9 +14,10 @@ main{max-width:1100px;margin:auto;padding:28px 20px 48px}header{display:flex;jus
 h1{font-size:clamp(1.5rem,4vw,2.4rem);margin:0}small,.muted{color:var(--muted)}
 .banner{margin:24px 0;padding:16px 20px;border-radius:12px;background:#183c34;font-size:1.15rem;font-weight:700}
 .banner.flowing{background:#493b18}.banner.alert{background:#512630}
-.hero,.cards{display:grid;gap:14px}.hero{grid-template-columns:1fr 1fr}.cards{grid-template-columns:repeat(4,1fr);margin:16px 0}
+.hero,.cards{display:grid;gap:14px}.hero{grid-template-columns:1fr 1fr}.cards{grid-template-columns:repeat(3,1fr);margin:16px 0}
 .card{background:var(--panel);padding:20px;border-radius:14px;min-width:0}.hero .value{font-size:clamp(2rem,7vw,4rem);font-weight:750;line-height:1.1;margin:8px 0}
 .cards .value{font-size:1.45rem;font-weight:700;margin-top:8px;overflow-wrap:anywhere}
+#sdError,#otaError{display:block;min-height:2.4em;margin-top:8px;font-size:.8rem}
 section{background:var(--panel);padding:20px;border-radius:14px;margin-top:16px}section h2{margin:0 0 16px;font-size:1.1rem}
 #flowChart{display:block;width:100%;height:230px}.days{display:grid;grid-template-columns:repeat(7,1fr);gap:8px}.day{padding:10px;background:#263743;border-radius:8px}.day b{display:block;margin-top:5px}
 footer{margin-top:16px;color:var(--muted);font-size:.9rem}
@@ -28,12 +29,15 @@ footer{margin-top:16px;color:var(--muted);font-size:.9rem}
 <div id="banner" class="banner">Connecting to monitor…</div>
 <div class="hero">
  <article class="card"><div class="muted">CURRENT FLOW</div><div id="flow" class="value">--</div><div class="muted">liters per minute</div></article>
+ <article class="card"><div class="muted">PRESSURE</div><div id="pressure" class="value">--</div><div class="muted">PSI</div><small id="pressureError" role="status"></small></article>
  <article class="card"><div class="muted">TODAY'S TOTAL</div><div id="today" class="value">--</div><div class="muted">liters</div></article>
 </div>
 <div class="cards">
  <article class="card"><div class="muted">LIFETIME</div><div id="lifetime" class="value">--</div><div class="muted">liters</div></article>
  <article class="card"><div class="muted">LAST SAMPLE</div><div id="updated" class="value">--</div></article>
- <article class="card"><div class="muted">SD CARD</div><div id="sd" class="value">--</div></article>
+ <article class="card"><div class="muted">NETWORK</div><div id="wifi" class="value">--</div></article>
+ <article class="card"><div class="muted">SD CARD</div><div id="sd" class="value">--</div><small id="sdError" role="status"></small></article>
+ <article class="card"><div class="muted">OTA UPDATE</div><div id="ota" class="value">--</div><small id="otaError" role="status"></small></article>
  <article class="card"><div class="muted">UPTIME / BOOT</div><div id="uptime" class="value">--</div></article>
 </div>
 <section><h2>Flow history <select id="range" aria-label="History range"><option value="24h">Last 24 hours</option><option value="14d">Last 14 days</option></select></h2><canvas id="flowChart" aria-label="Water flow history"></canvas></section>
@@ -48,14 +52,20 @@ async function refresh(){try{
  const range=document.querySelector('#range').value;
  const [s,h]=await Promise.all([getData('/api/status','/status.json'),getData('/api/history?range='+range,range==='24h'?'/history-24h.json':'/history.json')]);
  document.querySelector('#flow').textContent=number(s.flow_rate_lpm,2);
+ document.querySelector('#pressure').textContent=s.pressure_status==='fault'?'FAULT':s.pressure_psi===null?'--':number(s.pressure_psi,1);
+ document.querySelector('#pressureError').textContent=s.pressure_error||'';
  document.querySelector('#today').textContent=number(s.today_liters);
  document.querySelector('#lifetime').textContent=number(s.lifetime_liters);
  document.querySelector('#updated').textContent=s.last_updated||'not available';
- document.querySelector('#sd').textContent=s.sd_status;
+ document.querySelector('#wifi').textContent=s.wifi_status||'not reported';
+ document.querySelector('#sd').textContent=s.sd_status||'unknown';
+ document.querySelector('#sdError').textContent=s.sd_error||s.sd_message||'';
+ document.querySelector('#ota').textContent=s.ota_status||'not reported';
+ document.querySelector('#otaError').textContent=s.ota_error||'';
  document.querySelector('#uptime').textContent=number(s.uptime_seconds,0)+'s / '+number(s.boot_count,0);
  document.querySelector('#firmware').textContent=s.firmware_version;
- const b=document.querySelector('#banner'); b.className='banner'+(s.leak_alert?' alert':s.flow_rate_lpm>0?' flowing':'');
- b.textContent=s.leak_alert?'LEAK ALERT — sustained flow detected':s.flow_rate_lpm>0?'FLOWING — water use detected':'NORMAL — no flow detected';
+ const b=document.querySelector('#banner'); b.className='banner'+(s.sensor_status==='unavailable'||s.pressure_status==='fault'?' alert':s.leak_alert?' alert':s.flow_rate_lpm>0?' flowing':'');
+ b.textContent=s.sensor_status==='unavailable'?'FLOW INPUT UNAVAILABLE — check sensor wiring':s.pressure_status==='fault'?'PRESSURE SENSOR FAULT — check sensor and divider wiring':s.leak_alert?'LEAK ALERT — sustained flow detected':s.flow_rate_lpm>0?'FLOWING — water use detected':'NORMAL — no flow detected';
  WaterChart.draw(document.querySelector('#flowChart'),h.points||[]);
  document.querySelector('#days').innerHTML=(h.daily_totals||[]).map(d=>'<div class="day">'+d.date+'<b>'+number(d.volume_l)+ ' L</b></div>').join('');
  }catch(_){document.querySelector('#banner').textContent='Monitor unavailable — retrying';}}

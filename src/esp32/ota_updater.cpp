@@ -7,6 +7,8 @@
 #include <Update.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
 #include <mbedtls/md.h>
 #include <mbedtls/pk.h>
 #include <time.h>
@@ -17,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <limits>
@@ -50,6 +53,33 @@ constexpr std::size_t kMaxManifestBytes = 4096;
 constexpr std::size_t kMaxRedirects = 4;
 constexpr std::uint32_t kUpdateCheckIntervalMs = 60U * 60U * 1000U;
 constexpr char kBoardName[] = "esp32-c3-supermini";
+std::atomic<OtaPublicStatus> publicStatus{OtaPublicStatus::Starting};
+std::atomic<OtaPublicError> publicError{OtaPublicError::None};
+
+OtaPublicError classifyError(const String& error) {
+    if (error.indexOf("public key") >= 0 || error.indexOf("signature") >= 0 ||
+        error.indexOf("manifest") >= 0 || error.indexOf("board") >= 0) {
+        return OtaPublicError::ReleaseRejected;
+    }
+    if (error.indexOf("size") >= 0 || error.indexOf("partition") >= 0 ||
+        error.indexOf("SHA-256") >= 0) {
+        return OtaPublicError::ImageRejected;
+    }
+    if (error.indexOf("write") >= 0 || error.indexOf("flash") >= 0) {
+        return OtaPublicError::FlashWrite;
+    }
+    if (error.indexOf("finaliz") >= 0 || error.indexOf("boot partition") >= 0) {
+        return OtaPublicError::Finalize;
+    }
+    return OtaPublicError::Network;
+}
+
+void logOtaFailure(const char* operation, const String& error,
+                   OtaPublicError issue) {
+    setOtaStatus(OtaPublicStatus::Failed, issue);
+    Serial.print(operation);
+    Serial.println(error);
+}
 
 bool validHttpsUrl(const String& url) {
     if (!url.startsWith("https://")) {
@@ -311,11 +341,27 @@ bool streamFirmware(const ReleaseManifest& manifest, const String& firmwareUrl,
         error = "OTA firmware size is invalid";
         return false;
     }
+    const esp_partition_t* runningPartition = esp_ota_get_running_partition();
+    const esp_partition_t* targetPartition =
+        esp_ota_get_next_update_partition(nullptr);
+    if (runningPartition == nullptr || targetPartition == nullptr ||
+        targetPartition->address == runningPartition->address ||
+        targetPartition->type != ESP_PARTITION_TYPE_APP ||
+        (targetPartition->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0 &&
+         targetPartition->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_1)) {
+        error = "OTA target partition is unavailable or incompatible";
+        return false;
+    }
+    if (manifest.size > targetPartition->size) {
+        error = "OTA firmware exceeds the target partition size";
+        return false;
+    }
     return httpsGet(
         firmwareUrl,
-        [&manifest](HTTPClient& http, String& requestError) {
+        [&manifest, runningPartition,
+         targetPartition](HTTPClient& http, String& requestError) {
             const int contentLength = http.getSize();
-            if (contentLength >= 0 &&
+            if (contentLength < 0 ||
                 static_cast<std::uint64_t>(contentLength) != manifest.size) {
                 requestError = "OTA firmware size differs from the manifest";
                 return false;
@@ -368,12 +414,22 @@ bool streamFirmware(const ReleaseManifest& manifest, const String& firmwareUrl,
                                               available, remaining));
                 const std::size_t received =
                     stream->readBytes(buffer.data(), requested);
-                if (received == 0 ||
-                    mbedtls_md_update(&hash, buffer.data(), received) != 0 ||
-                    Update.write(buffer.data(), received) != received) {
+                if (received == 0) {
                     mbedtls_md_free(&hash);
                     Update.abort();
                     requestError = "OTA firmware transfer failed";
+                    return false;
+                }
+                if (mbedtls_md_update(&hash, buffer.data(), received) != 0) {
+                    mbedtls_md_free(&hash);
+                    Update.abort();
+                    requestError = "OTA firmware hash update failed";
+                    return false;
+                }
+                if (Update.write(buffer.data(), received) != received) {
+                    mbedtls_md_free(&hash);
+                    Update.abort();
+                    requestError = "OTA firmware flash write failed";
                     return false;
                 }
                 receivedTotal += received;
@@ -407,9 +463,25 @@ bool streamFirmware(const ReleaseManifest& manifest, const String& firmwareUrl,
                 requestError = "OTA firmware SHA-256 mismatch";
                 return false;
             }
-            if (!Update.end(true) || !Update.isFinished()) {
+            setOtaStatus(OtaPublicStatus::Installing);
+            if (!Update.end() || !Update.isFinished()) {
                 Update.abort();
                 requestError = "OTA firmware could not be finalized";
+                if (esp_ota_set_boot_partition(runningPartition) != ESP_OK) {
+                    requestError +=
+                        "; restoring the running partition failed";
+                }
+                return false;
+            }
+            const esp_partition_t* bootPartition = esp_ota_get_boot_partition();
+            if (bootPartition == nullptr ||
+                bootPartition->address != targetPartition->address) {
+                const esp_err_t restoreResult =
+                    esp_ota_set_boot_partition(runningPartition);
+                requestError = "OTA boot partition selection failed";
+                if (restoreResult != ESP_OK) {
+                    requestError += "; restoring the running partition failed";
+                }
                 return false;
             }
             return true;
@@ -426,46 +498,65 @@ void synchronizeClock() {
 }
 
 void checkAndInstallUpdate() {
+    setOtaStatus(OtaPublicStatus::Checking);
     if (std::strlen(WATER_OTA_PUBLIC_KEY_PEM) == 0) {
-        Serial.println("OTA disabled: configure the release signing public key");
+        logOtaFailure(
+            "OTA disabled: ",
+            "configure the release signing public key in the local trust header",
+            OtaPublicError::Configuration);
         return;
     }
     if (std::strlen(WATER_OTA_ROOT_CA) == 0) {
-        Serial.println("OTA disabled: configure an HTTPS root CA");
+        logOtaFailure("OTA disabled: ",
+                      "configure an HTTPS root CA in the local trust header",
+                      OtaPublicError::Configuration);
         return;
     }
 
     synchronizeClock();
     if (time(nullptr) < 1700000000) {
-        Serial.println("OTA deferred: trusted time is unavailable");
+        logOtaFailure("OTA deferred: ", "trusted time is unavailable",
+                      OtaPublicError::Time);
         return;
     }
 
     ReleaseManifest manifest;
     String error;
     if (!readCurrentManifest(manifest, error)) {
-        if (error != "no newer OTA release") {
-            Serial.print("OTA check failed: ");
-            Serial.println(error);
+        if (error == "no newer OTA release") {
+            setOtaStatus(OtaPublicStatus::UpToDate);
+        } else {
+            logOtaFailure("OTA check failed: ", error, classifyError(error));
         }
         return;
     }
     const String firmwareUrl = firmwareUrlFromManifest(manifest, error);
     if (firmwareUrl.isEmpty()) {
-        Serial.print("OTA check failed: ");
-        Serial.println(error);
+        logOtaFailure("OTA check failed: ", error, classifyError(error));
         return;
     }
     Serial.print("Installing signed firmware version ");
     Serial.println(manifest.version.c_str());
+    setOtaStatus(OtaPublicStatus::Downloading);
     if (!streamFirmware(manifest, firmwareUrl, error)) {
-        Serial.print("OTA install failed: ");
-        Serial.println(error);
+        logOtaFailure("OTA install failed: ", error, classifyError(error));
         return;
     }
+    const esp_partition_t* runningPartition = esp_ota_get_running_partition();
     Serial.println("OTA image verified; restarting");
+    setOtaStatus(OtaPublicStatus::Restarting);
     vTaskDelay(pdMS_TO_TICKS(500));
     ESP.restart();
+    const esp_err_t restoreResult =
+        runningPartition == nullptr
+            ? ESP_ERR_NOT_FOUND
+            : esp_ota_set_boot_partition(runningPartition);
+    if (restoreResult != ESP_OK) {
+        Serial.printf("OTA restart and boot-partition restore failed: %s\n",
+                      esp_err_to_name(restoreResult));
+    }
+    logOtaFailure("OTA restart failed: ", "restart request returned",
+                  OtaPublicError::Restart);
 }
 
 void otaTask(void*) {
@@ -474,14 +565,76 @@ void otaTask(void*) {
             checkAndInstallUpdate();
             vTaskDelay(pdMS_TO_TICKS(kUpdateCheckIntervalMs));
         } else {
+            setOtaStatus(OtaPublicStatus::WaitingForWifi,
+                         OtaPublicError::Network);
             vTaskDelay(pdMS_TO_TICKS(10000));
         }
     }
 }
 }  // namespace
 
-void startOtaUpdater() {
+bool startOtaUpdater() {
     if (xTaskCreate(otaTask, "water-ota", 8192, nullptr, 1, nullptr) != pdPASS) {
         Serial.println("OTA updater task could not start");
+        setOtaStatus(OtaPublicStatus::Failed, OtaPublicError::ServiceStart);
+        return false;
     }
+    return true;
+}
+
+OtaStatusSnapshot otaStatusSnapshot() {
+    return {publicStatus.load(std::memory_order_relaxed),
+            publicError.load(std::memory_order_relaxed)};
+}
+
+const char* otaStatusText(OtaPublicStatus status) {
+    switch (status) {
+        case OtaPublicStatus::Starting: return "Starting";
+        case OtaPublicStatus::Ready: return "Ready";
+        case OtaPublicStatus::WaitingForWifi: return "Waiting for Wi-Fi";
+        case OtaPublicStatus::Checking: return "Checking for updates";
+        case OtaPublicStatus::UpToDate: return "Up to date";
+        case OtaPublicStatus::Downloading: return "Downloading update";
+        case OtaPublicStatus::Installing: return "Verifying and installing";
+        case OtaPublicStatus::Restarting: return "Restarting to apply update";
+        case OtaPublicStatus::Validating: return "Validating new firmware";
+        case OtaPublicStatus::Confirmed: return "Update confirmed";
+        case OtaPublicStatus::RolledBack: return "Rolled back";
+        case OtaPublicStatus::Failed: return "Update failed";
+    }
+    return "Unknown";
+}
+
+const char* otaErrorText(OtaPublicError error) {
+    switch (error) {
+        case OtaPublicError::None: return "";
+        case OtaPublicError::Configuration:
+            return "Configure OTA trust settings locally.";
+        case OtaPublicError::Network:
+            return "Check Wi-Fi and HTTPS access.";
+        case OtaPublicError::Time:
+            return "Check network time synchronization.";
+        case OtaPublicError::ReleaseRejected:
+            return "Release signature or board/version metadata was rejected.";
+        case OtaPublicError::ImageRejected:
+            return "Image size/hash does not match the release or OTA slot.";
+        case OtaPublicError::Transfer:
+            return "Download interrupted; retry after network recovers.";
+        case OtaPublicError::FlashWrite:
+            return "Flash write failed; the running firmware remains active.";
+        case OtaPublicError::Finalize:
+            return "Update finalization failed; the running firmware remains active.";
+        case OtaPublicError::Restart:
+            return "Device could not restart to apply the update.";
+        case OtaPublicError::BootValidation:
+            return "Startup validation failed; the previous firmware was restored.";
+        case OtaPublicError::ServiceStart:
+            return "An essential firmware task failed to start.";
+    }
+    return "OTA status unavailable.";
+}
+
+void setOtaStatus(OtaPublicStatus status, OtaPublicError error) {
+    publicError.store(error, std::memory_order_relaxed);
+    publicStatus.store(status, std::memory_order_relaxed);
 }

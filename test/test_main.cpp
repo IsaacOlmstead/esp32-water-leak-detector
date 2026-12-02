@@ -1,13 +1,18 @@
 #include "csv_logger.h"
+#include "csv_format.h"
 #include "dashboard.h"
 #include "file_settings_store.h"
 #include "flow_monitor.h"
 #include "hardware_interfaces.h"
 #include "leak_detector.h"
+#include "pressure_sensor.h"
+#include "pulse_width_filter.h"
+#include "sd_csv_api.h"
 #include "simulator.h"
 #include "state_store.h"
 #include "update_simulator.h"
 #include "version.h"
+#include "wifi_failover.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <unordered_map>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
@@ -107,14 +113,38 @@ public:
 
 class FakeStorage final : public Storage {
 public:
-    bool begin() override { return true; }
+    enum class Failure { None, Begin, Append, Flush };
+
+    explicit FakeStorage(Failure failure = Failure::None) : failure_(failure) {}
+
+    bool begin() override {
+        return failAt(Failure::Begin, "injected SD begin failure");
+    }
     bool append(const Measurement&) override {
+        if (!failAt(Failure::Append, "injected SD write failure")) {
+            return false;
+        }
         ++rows;
         return true;
     }
-    bool flush() override { return true; }
-    std::string lastError() const override { return {}; }
+    bool flush() override {
+        return failAt(Failure::Flush, "injected SD flush failure");
+    }
+    std::string lastError() const override { return error_; }
     std::size_t rows = 0;
+
+private:
+    bool failAt(Failure operation, const std::string& message) {
+        if (failure_ != operation) {
+            error_.clear();
+            return true;
+        }
+        error_ = message;
+        return false;
+    }
+
+    Failure failure_;
+    std::string error_;
 };
 
 class FakeTimeSync final : public TimeSync {
@@ -124,6 +154,75 @@ public:
         return complete;
     }
     bool complete = false;
+};
+
+class FakeSdCsvRepository final : public SdCsvRepository {
+public:
+    bool forEachRecord(
+        const std::string& date,
+        const std::function<void(const SdCsvSample&)>& callback,
+        std::string& error) override {
+        const auto found = files.find(date);
+        if (found == files.end()) {
+            return true;
+        }
+        std::size_t start = found->second.find('\n');
+        if (start == std::string::npos) {
+            error = "missing CSV header";
+            return false;
+        }
+        ++start;
+        while (start < found->second.size()) {
+            const std::size_t end = found->second.find('\n', start);
+            if (end == std::string::npos) {
+                break;
+            }
+            SdCsvSample sample;
+            if (parseSdCsvRecord(found->second.substr(start, end - start),
+                                 sample)) {
+                callback(sample);
+            }
+            start = end + 1;
+        }
+        return true;
+    }
+
+    bool readDailyCsv(const std::string& date, std::string& contents,
+                      std::string& error) override {
+        const auto found = files.find(date);
+        if (found == files.end() || failRead) {
+            error = "mock SD read failure";
+            return false;
+        }
+        contents = found->second;
+        return true;
+    }
+
+    bool importDailyCsv(const std::string& date, const std::string& contents,
+                        std::string& error) override {
+        if (failImport || files.find(date) != files.end()) {
+            error = "mock SD import failure";
+            return false;
+        }
+        files.emplace(date, contents);
+        return true;
+    }
+
+    bool writeExportFile(const std::string& contents,
+                         std::string& error) override {
+        if (failExport) {
+            error = "mock export finalization failure";
+            return false;
+        }
+        exported = contents;
+        return true;
+    }
+
+    std::unordered_map<std::string, std::string> files;
+    std::string exported;
+    bool failRead = false;
+    bool failImport = false;
+    bool failExport = false;
 };
 
 std::string makeManifest(const std::vector<std::uint8_t>& firmware,
@@ -144,10 +243,11 @@ std::shared_ptr<UpdateSimulator> makeUpdater(
     const TestSignatureVerifier& verifier,
     const std::vector<std::uint8_t>& firmware,
     const std::string& manifest,
-    std::optional<std::size_t> interruptAfter = std::nullopt) {
+    std::optional<std::size_t> interruptAfter = std::nullopt,
+    SimulatedUpdateFailure failure = SimulatedUpdateFailure::None) {
     auto updater = std::make_shared<UpdateSimulator>(
         "esp32-c3-supermini", "1.0.0", verifier, 3600, 20, 4);
-    updater->configureRelease(manifest, firmware, interruptAfter);
+    updater->configureRelease(manifest, firmware, interruptAfter, failure);
     return updater;
 }
 
@@ -168,6 +268,11 @@ void requireFailedUpdateContinuesMonitoring(
     require(result.finalState.totalVolumeLiters > 0.0,
             name + " update failure does not stop flow accumulation");
     require(!result.updateError.empty(), name + " reports update failure");
+    require(result.dashboardStatus.otaStatus == "failed" &&
+                result.dashboardStatus.otaError.find("local diagnostics") !=
+                    std::string::npos &&
+                result.dashboardStatus.otaError != result.updateError,
+            name + " dashboard reports a concise non-diagnostic OTA error");
 }
 
 std::string readFile(const std::filesystem::path& path) {
@@ -234,6 +339,7 @@ void testDashboardDataApiAndPrivacy() {
                    "sensor_error,storage_error,boot_count,leak_event\n";
         writeDashboardRow(current, "2026-12-01T00:00:10+00:00", 4.0, 1.0);
         current << "corrupt,row,that,cannot,be,parsed,at,all\n";
+        current << "2026-12-01T00:00:15+00:00,9,10,5,7,10,10,true,,,1\n";
         current << "2026-12-01T00:00:20+00:00,9,10,5,7";
     }
 
@@ -245,12 +351,24 @@ void testDashboardDataApiAndPrivacy() {
     status.bootCount = 2;
     status.firmwareVersion = "1.2.3";
     status.sdStatus = "available";
+    status.sdMessage = "Card mounted.";
+    status.sdError = "Check card seating and power.";
+    status.otaStatus = "failed";
+    status.otaError = "Update download was interrupted; retry.";
     status.lastUpdated = "2026-12-01T00:00:10+00:00";
     DashboardApi api(directory.path(), status);
 
     const std::string statusJson = api.statusJson();
     require(statusJson.find("\"flow_rate_lpm\":4") != std::string::npos &&
                 statusJson.find("\"sd_status\":\"available\"") !=
+                    std::string::npos &&
+                statusJson.find("\"sd_message\":\"Card mounted.\"") !=
+                    std::string::npos &&
+                statusJson.find("\"sd_error\":\"Check card seating and power.\"") !=
+                    std::string::npos &&
+                statusJson.find("\"ota_status\":\"failed\"") !=
+                    std::string::npos &&
+                statusJson.find("\"ota_error\":\"Update download was interrupted; retry.\"") !=
                     std::string::npos &&
                 statusJson.find("wifi") == std::string::npos,
             "status API exposes required public monitor state");
@@ -330,11 +448,16 @@ void testDashboardDataApiAndPrivacy() {
                 "API response must not contain credential-like fields");
     }
     const std::string dashboardHtml = dashboardIndexHtml();
+    require(dashboardHtml.find("OTA UPDATE") != std::string::npos &&
+                dashboardHtml.find("otaError") != std::string::npos &&
+                dashboardHtml.find("sdError") != std::string::npos,
+            "dashboard displays concise OTA and SD status messages");
     const std::regex privateUiTerms(
-        R"regex(wi.?fi|wireless|ssid|password|passwd|secret|api[_-]?key|private[_-]?key)regex",
+        R"regex(ssid|password|passwd|secret|api[_-]?key|private[_-]?key)regex",
         std::regex_constants::icase);
-    require(!std::regex_search(dashboardHtml, privateUiTerms),
-            "dashboard UI must not expose Wi-Fi details or credentials");
+    require(!std::regex_search(dashboardHtml, privateUiTerms) &&
+                dashboardHtml.find("NETWORK") != std::string::npos,
+            "dashboard shows safe network status without credentials");
     require(api.handle({"POST", "/api/status", ""}).statusCode == 405,
             "dashboard API rejects non-GET methods");
     require(api.handle({"GET", "/api/history", "range=24h&admin=true"})
@@ -346,6 +469,45 @@ void testDashboardDataApiAndPrivacy() {
     require(api.handle({"GET", "/chart.js", ""}).body.find("1.0.0") !=
                 std::string::npos,
             "dashboard serves its pinned local chart script");
+}
+
+void testDashboardRejectsCorruptAndOversizedImports() {
+    DashboardStatus status;
+    status.sdStatus = "available";
+    status.lastUpdated = "2026-12-01T12:00:00+00:00";
+
+    const TemporaryDirectory corruptDirectory("dashboard-corrupt");
+    const auto corruptFile =
+        corruptDirectory.path() / "water_2026-12-01.csv";
+    const std::string corruptContents = "wrong-format\nexisting data\n";
+    {
+        std::ofstream output(corruptFile);
+        output << corruptContents;
+    }
+    DashboardApi corruptApi(corruptDirectory.path(), status);
+    const DashboardResponse corruptResponse =
+        corruptApi.handle({"GET", "/api/day", "date=2026-12-01"});
+    require(corruptResponse.statusCode == 500,
+            "dashboard rejects an unexpected CSV header");
+    require(readFile(corruptFile) == corruptContents,
+            "dashboard import failure never deletes or rewrites source data");
+
+    const TemporaryDirectory oversizedDirectory("dashboard-oversized");
+    const auto oversizedFile =
+        oversizedDirectory.path() / "water_2026-12-01.csv";
+    {
+        std::ofstream output(oversizedFile);
+        output << kWaterCsvHeader << '\n';
+    }
+    std::filesystem::resize_file(oversizedFile, kMaxDailyCsvBytes + 1U);
+    DashboardApi oversizedApi(oversizedDirectory.path(), status);
+    const DashboardResponse oversizedResponse =
+        oversizedApi.handle({"GET", "/api/day", "date=2026-12-01"});
+    require(oversizedResponse.statusCode == 500,
+            "dashboard rejects an oversized daily log");
+    require(std::filesystem::file_size(oversizedFile) ==
+                kMaxDailyCsvBytes + 1U,
+            "oversized source file remains unchanged after rejection");
 }
 
 void testFlowAndRollover() {
@@ -439,6 +601,89 @@ void testCsvAndOfflineSimulation() {
             "repeated runs append without duplicating the CSV header");
 }
 
+void testCsvLogRecoveryAndWriteFailures() {
+    const TemporaryDirectory directory("csv-recovery");
+    const auto csvFile = directory.path() / "water_2026-12-01.csv";
+    {
+        std::ofstream output(csvFile, std::ios::binary);
+        output << kWaterCsvHeader << '\n';
+        writeDashboardRow(output, "2026-12-01T00:00:10+00:00", 2.0, 0.5);
+        output << "interrupted,partial,record";
+    }
+
+    Measurement sample;
+    sample.timestamp = "2026-12-01T00:00:20+00:00";
+    sample.localDate = "2026-12-01";
+    sample.clockAvailable = true;
+    sample.flowRateLitersPerMinute = 3.0;
+    sample.totalVolumeLiters = 10.5;
+    sample.dailyVolumeLiters = 5.5;
+    sample.dailyChangeLiters = 0.5;
+    sample.pulseCount = 5;
+    sample.uptimeSeconds = 20;
+    sample.wifiConnected = true;
+    sample.bootCount = 1;
+    CsvLogger logger(directory.path(), 1);
+    require(logger.append(sample).success,
+            "logger recovers by separating an interrupted final record");
+
+    DashboardStatus status;
+    status.sdStatus = "available";
+    status.lastUpdated = sample.timestamp;
+    DashboardApi api(directory.path(), status);
+    require(countOccurrences(api.dayJson("2026-12-01"), "\"flow_lpm\"") == 2,
+            "dashboard ignores interrupted row and reads later complete rows");
+
+    const TemporaryDirectory badDirectory("csv-bad-header");
+    const auto badFile = badDirectory.path() / "water_2026-12-01.csv";
+    const std::string badContents = "not-a-water-log\nkeep this data\n";
+    {
+        std::ofstream output(badFile);
+        output << badContents;
+    }
+    CsvLogger badLogger(badDirectory.path(), 1);
+    const LogResult rejected = badLogger.append(sample);
+    require(!rejected.success &&
+                rejected.error.find("invalid header") != std::string::npos,
+            "logger rejects an existing file with an unexpected format");
+    require(readFile(badFile) == badContents,
+            "logger leaves an invalid existing file untouched");
+
+    const TemporaryDirectory failedDirectory("csv-write-failure");
+    std::filesystem::create_directory(
+        failedDirectory.path() / "water_uptime.csv");
+    SimulatorConfig config;
+    config.settings.pulsesPerLiter = 100.0;
+    config.durationSeconds = 20;
+    config.clockAvailable = false;
+    config.outputDirectory = failedDirectory.path();
+    const SimulationResult result = runSimulation(config);
+    require(result.sampleCount == 2 && result.finalState.totalVolumeLiters > 0.0,
+            "monitor continues sampling when CSV storage writes fail");
+    require(!result.storageAvailable && !result.storageError.empty(),
+            "CSV write failure is reported clearly");
+
+    const TemporaryDirectory exportDirectory("dashboard-export-failure");
+    const auto statusFile = exportDirectory.path() / "status.json";
+    {
+        std::ofstream output(statusFile);
+        output << "previous-valid-export";
+    }
+    std::filesystem::create_directory(
+        std::filesystem::path(statusFile.string() + ".tmp"));
+    SimulatorConfig exportConfig;
+    exportConfig.settings.pulsesPerLiter = 100.0;
+    exportConfig.durationSeconds = 20;
+    exportConfig.outputDirectory = exportDirectory.path();
+    const SimulationResult exportResult = runSimulation(exportConfig);
+    require(exportResult.sampleCount == 2 &&
+                exportResult.finalState.totalVolumeLiters > 0.0,
+            "monitor continues when dashboard export fails");
+    require(!exportResult.dashboardAvailable &&
+                readFile(statusFile) == "previous-valid-export",
+            "interrupted dashboard export preserves previous valid output");
+}
+
 void testMissingSdContinuesAndClockUnavailable() {
     const TemporaryDirectory directory("no-sd");
     SimulatorConfig config;
@@ -502,6 +747,102 @@ void testStateRecoveryAndRestart() {
     require(secondRun.finalState.totalVolumeLiters >
                 firstRun.finalState.totalVolumeLiters,
             "a later process recovers and extends lifetime total");
+}
+
+void testStateImportAndAtomicSafety() {
+    const TemporaryDirectory directory("state-safety");
+    const auto stateFile = directory.path() / "state.txt";
+    const PersistedState missing = loadState(stateFile);
+    require(missing.totalVolumeLiters == 0.0 &&
+                missing.dailyVolumeLiters == 0.0 && missing.localDate.empty(),
+            "missing state file uses the safe default state");
+
+    {
+        std::ofstream output(stateFile);
+        output << "WATER_MONITOR_STATE,1\n1.5 0.25 \"2026-12-01\"\n";
+    }
+    const PersistedState versionOne = loadState(stateFile);
+    requireNear(versionOne.totalVolumeLiters, 1.5, 1e-12,
+                "supported legacy state format imports");
+
+    const auto requireInvalidState = [&stateFile](const std::string& value,
+                                                  const std::string& message) {
+        std::ofstream output(stateFile, std::ios::trunc);
+        output << value;
+        output.close();
+        bool rejected = false;
+        try {
+            (void)loadState(stateFile);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        require(rejected, message);
+    };
+    requireInvalidState("WATER_MONITOR_STATE,9\n1 0 \"2026-12-01\" 0\n",
+                        "unsupported state version is rejected");
+    requireInvalidState("WATER_MONITOR_STATE,2\n1 0 \"2026-12-01\"\n",
+                        "state file missing a required field is rejected");
+    requireInvalidState(
+        "WATER_MONITOR_STATE,2\n1 0 \"2026-12-01\" 0 trailing\n",
+        "state file with trailing data is rejected");
+    requireInvalidState(std::string(4097, 'x'),
+                        "oversized state file is rejected");
+
+    const TemporaryDirectory corruptStateDirectory("corrupt-state-monitor");
+    const auto corruptStateFile =
+        corruptStateDirectory.path() / "state.txt";
+    const std::string corruptState = "WATER_MONITOR_STATE,2\npartial";
+    {
+        std::ofstream output(corruptStateFile);
+        output << corruptState;
+    }
+    SimulatorConfig monitorConfig;
+    monitorConfig.durationSeconds = 20;
+    monitorConfig.stateFile = corruptStateFile;
+    monitorConfig.outputDirectory = corruptStateDirectory.path() / "logs";
+    const SimulationResult monitorResult = runSimulation(monitorConfig);
+    require(monitorResult.sampleCount == 2 &&
+                monitorResult.finalState.totalVolumeLiters > 0.0,
+            "monitor continues with safe defaults after corrupt state import");
+    require(!monitorResult.persistenceAvailable &&
+                readFile(corruptStateFile) == corruptState,
+            "corrupt state is reported and never overwritten");
+
+    const PersistedState previous{12.5, 1.25, "2026-12-01", 4};
+    saveStateAtomically(stateFile, previous);
+    const std::string previousContents = readFile(stateFile);
+    const auto temporary = std::filesystem::path(stateFile.string() + ".tmp");
+    std::filesystem::create_directory(temporary);
+    PersistedState replacement{99.0, 9.0, "2026-12-01", 5};
+    bool failedOpen = false;
+    try {
+        saveStateAtomically(stateFile, replacement);
+    } catch (const std::runtime_error&) {
+        failedOpen = true;
+    }
+    require(failedOpen, "state export reports temporary-file open failure");
+    require(readFile(stateFile) == previousContents,
+            "failed state export preserves the prior valid file");
+    std::filesystem::remove(temporary);
+
+#if defined(__linux__)
+    std::error_code linkError;
+    std::filesystem::create_symlink("/dev/full", temporary, linkError);
+    if (!linkError) {
+        bool failedFlush = false;
+        try {
+            saveStateAtomically(stateFile, replacement);
+        } catch (const std::runtime_error& error) {
+            failedFlush = std::string(error.what()).find("flush") !=
+                          std::string::npos;
+        }
+        require(failedFlush, "state export reports a failed flush");
+        require(readFile(stateFile) == previousContents,
+                "failed flush preserves the prior valid state export");
+        require(!std::filesystem::exists(temporary),
+                "failed export removes only the temporary path");
+    }
+#endif
 }
 
 void testMultiDayTotalsAndUptimeAcrossRestart() {
@@ -593,6 +934,92 @@ void testMultiDayTotalsAndUptimeAcrossRestart() {
                 "persisted state survives the multi-day restart");
 }
 
+void testSdCsvHistoryImportExportRoutes() {
+    const auto dailyCsv = [](const std::string& timestamp,
+                             const std::string& flow = "1.25") {
+        return std::string(kWaterCsvHeader) + "\n" + timestamp + "," + flow +
+               ",2,1,0.5,5,10,true,,,1,\n";
+    };
+    FakeSdCsvRepository repository;
+    const std::string currentCsv =
+        dailyCsv("2026-12-01T12:00:00+00:00");
+    repository.files.emplace("2026-12-01", currentCsv);
+    SdCsvApi api(repository);
+
+    const std::string history =
+        api.historyJson("24h", "2026-12-01T12:00:10+00:00");
+    require(countOccurrences(history, "\"flow_lpm\"") == 288 &&
+                history.find("\"date\":\"2026-12-01\",\"volume_l\":0.5") !=
+                    std::string::npos,
+            "SD history route returns bounded buckets and daily totals");
+    const std::string day = api.dayJson("2026-12-01");
+    require(day.find("\"flow_lpm\":1.25") != std::string::npos &&
+                day.find("\"truncated\":false") != std::string::npos,
+            "SD day route returns validated samples and total summary");
+
+    const std::string importedCsv =
+        dailyCsv("2026-11-30T08:00:00+00:00", "0.75");
+    api.importCsv("2026-11-30", importedCsv);
+    require(repository.files.at("2026-11-30") == importedCsv,
+            "valid daily CSV import is stored under its validated date");
+    const auto requireImportRejected =
+        [&api](const std::string& date, const std::string& contents,
+               const std::string& message) {
+            bool rejected = false;
+            try {
+                api.importCsv(date, contents);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            require(rejected, message);
+        };
+    const std::string incompleteCsv =
+        dailyCsv("2026-11-29T08:00:00+00:00");
+    requireImportRejected(
+        "2026-11-29",
+        incompleteCsv.substr(0, incompleteCsv.size() - 1),
+        "incomplete final CSV record is rejected on import");
+    requireImportRejected(
+        "2026-11-29",
+        dailyCsv("2026-11-28T08:00:00+00:00"),
+        "CSV records for a different date are rejected");
+    requireImportRejected(
+        "2026-11-29",
+        dailyCsv("2026-11-29T08:00:00+00:00", "malformed"),
+        "malformed CSV records are rejected");
+    requireImportRejected(
+        "2026-11-29",
+        std::string(SdCsvApi::kMaxImportBytes + 1, 'x'),
+        "oversized CSV imports are rejected");
+    bool duplicateImportRejected = false;
+    try {
+        api.importCsv("2026-11-30", importedCsv);
+    } catch (const std::runtime_error&) {
+        duplicateImportRejected = true;
+    }
+    require(duplicateImportRejected,
+            "imports never replace an existing daily log");
+
+    require(api.exportCsv("2026-12-01") == currentCsv &&
+                repository.exported == currentCsv,
+            "CSV export is validated before its transaction is finalized");
+    repository.exported = "previous export";
+    repository.failExport = true;
+    bool exportFailureReported = false;
+    try {
+        (void)api.exportCsv("2026-12-01");
+    } catch (const std::runtime_error&) {
+        exportFailureReported = true;
+    }
+    require(exportFailureReported &&
+                repository.exported == "previous export",
+            "failed export preserves the previous valid export");
+    require(validStorageApiToken("local-token", "local-token") &&
+                !validStorageApiToken("", "") &&
+                !validStorageApiToken("local-token", "wrong-token"),
+            "storage control routes require a configured matching token");
+}
+
 void testClockFormattingAndVersions() {
     const auto utc = parseIso8601Utc("2026-11-30T23:30:00Z");
     require(utc.has_value(), "UTC timestamp parses");
@@ -612,6 +1039,160 @@ void testClockFormattingAndVersions() {
         rejectedInvalidVersion = true;
     }
     require(rejectedInvalidVersion, "invalid version is rejected");
+}
+
+void testSettingsImportAndTransactionalWrite() {
+    const TemporaryDirectory directory("settings-safety");
+    const auto settingsFile = directory.path() / "monitor.cfg";
+    FileSettingsStore store(settingsFile);
+    const MonitorSettings defaults = store.load(MonitorSettings{});
+    requireNear(defaults.pulsesPerLiter, MonitorSettings{}.pulsesPerLiter,
+                1e-12, "missing settings file uses defaults");
+
+    MonitorSettings previous;
+    previous.pulsesPerLiter = 275.0;
+    store.save(previous);
+    const std::string previousContents = readFile(settingsFile);
+
+    const auto requireInvalidSettings =
+        [&settingsFile](const std::string& value, const std::string& message) {
+            std::ofstream output(settingsFile, std::ios::trunc);
+            output << value;
+            output.close();
+            bool rejected = false;
+            try {
+                (void)FileSettingsStore(settingsFile).load(MonitorSettings{});
+            } catch (const std::runtime_error&) {
+                rejected = true;
+            }
+            require(rejected, message);
+        };
+    requireInvalidSettings(
+        "# Water monitor settings, version 9\npulses_per_liter=275\n",
+        "unsupported settings version is rejected");
+    requireInvalidSettings(
+        "# Water monitor settings, version 1\npulses_per_liter=275\n",
+        "settings missing required fields are rejected");
+    requireInvalidSettings(std::string(4097, 'x'),
+                           "oversized settings import is rejected");
+
+    store.save(previous);
+    const auto temporary =
+        std::filesystem::path(settingsFile.string() + ".tmp");
+    std::filesystem::create_directory(temporary);
+    MonitorSettings replacement = previous;
+    replacement.pulsesPerLiter = 999.0;
+    bool failed = false;
+    try {
+        store.save(replacement);
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    require(failed, "settings export reports a temporary-file failure");
+    require(readFile(settingsFile) == previousContents,
+            "failed settings export preserves the prior valid file");
+
+    std::filesystem::create_directory(temporary);
+    SimulatorConfig monitorConfig;
+    monitorConfig.durationSeconds = 20;
+    monitorConfig.settingsFile = settingsFile;
+    monitorConfig.outputDirectory = directory.path() / "monitor";
+    const SimulationResult monitorResult = runSimulation(monitorConfig);
+    require(monitorResult.sampleCount == 2 &&
+                monitorResult.finalState.totalVolumeLiters > 0.0,
+            "monitor continues when settings export storage fails");
+    require(!monitorResult.persistenceAvailable &&
+                readFile(settingsFile) == previousContents,
+            "settings export failure is reported without replacing old data");
+}
+
+void testWifiFallbackAndBackoff() {
+    WifiFailover failover;
+    const auto first = failover.poll(0, false);
+    require(first == WifiNetwork::Primary,
+            "Wi-Fi failover tries the primary network first");
+    require(failover.status(false) ==
+                WifiPublicStatus::ConnectingToPrimary,
+            "primary connection status is visible without credentials");
+    failover.failAttempt(0);
+    require(!failover.poll(1999, false).has_value(),
+            "Wi-Fi fallback waits through the first backoff");
+    const auto second = failover.poll(2000, false);
+    require(second == WifiNetwork::Primary,
+            "primary gets its second retry before backup");
+    failover.failAttempt(2000);
+    require(!failover.poll(6999, false).has_value(),
+            "second retry uses the longer backoff");
+    const auto third = failover.poll(7000, false);
+    require(third == WifiNetwork::Primary,
+            "primary receives the configured retry limit");
+    failover.failAttempt(7000);
+    require(!failover.poll(21999, false).has_value(),
+            "network switching waits for the final backoff");
+    const auto backup = failover.poll(22000, false);
+    require(backup == WifiNetwork::Backup &&
+                failover.status(false) ==
+                    WifiPublicStatus::ConnectingToBackup,
+            "backup is tried only after primary retries are exhausted");
+    require(std::string(wifiPublicStatusText(
+                WifiPublicStatus::ConnectedToBackup)) ==
+                "Connected to backup",
+            "public network status names the selected profile, not its SSID");
+
+    require(!failover.poll(22001, true).has_value() &&
+                failover.status(true) ==
+                    WifiPublicStatus::ConnectedToBackup,
+            "successful backup connection becomes the active network");
+    require(!failover.poll(100000, true).has_value() &&
+                failover.status(true) ==
+                    WifiPublicStatus::ConnectedToBackup,
+            "connected backup is not displaced by primary retries");
+    require(!failover.poll(100001, false).has_value(),
+            "disconnect begins a bounded retry delay");
+    require(failover.poll(102001, false) == WifiNetwork::Backup,
+            "reconnect attempts remain on the previously active network");
+}
+
+void testPressureConversionAndRange() {
+    const PressureReading low = pressureFromAdcMilliVolts(332);
+    require(low.valid, "pressure at the low sensor range is accepted");
+    requireNear(low.pressurePsi, 0.05, 0.1,
+                "low sensor voltage maps to approximately zero PSI");
+
+    const PressureReading midpoint = pressureFromAdcMilliVolts(1656);
+    require(midpoint.valid, "mid-range pressure voltage is accepted");
+    requireNear(midpoint.pressurePsi, 75.0, 0.1,
+                "midpoint sensor voltage maps to 75 PSI");
+
+    const PressureReading high = pressureFromAdcMilliVolts(2980);
+    require(high.valid, "pressure at the high sensor range is accepted");
+    requireNear(high.pressurePsi, 150.0, 0.1,
+                "high sensor voltage maps to 150 PSI");
+    require(!pressureFromAdcMilliVolts(331).valid,
+            "voltage below the expected sensor range is a fault");
+    require(!pressureFromAdcMilliVolts(2981).valid,
+            "voltage above the expected sensor range is a fault");
+}
+
+void testPulseWidthFilter() {
+    PulseWidthFilter filter;
+    require(filter.onEdge(true, 100, 100) == false,
+            "filtered pulse waits until its falling edge");
+    require(filter.onEdge(false, 150, 100) == false,
+            "pulse shorter than the minimum is ignored");
+    require(filter.onEdge(true, 200, 100) == false,
+            "next rising edge starts a new pulse");
+    require(filter.onEdge(false, 300, 100),
+            "pulse meeting the minimum width is counted");
+    require(filter.onEdge(true, 400, 100) == false &&
+                !filter.onEdge(false, 499, 100),
+            "narrow pulse is rejected after a valid pulse");
+
+    PulseWidthFilter unfiltered;
+    require(unfiltered.onEdge(true, 100, 0),
+            "zero-width setting preserves rising-edge counting");
+    require(!unfiltered.onEdge(false, 150, 0),
+            "zero-width setting does not count the falling edge");
 }
 
 void testSettingsStoreAndInterfaces() {
@@ -663,6 +1244,19 @@ void testSettingsStoreAndInterfaces() {
     require(storage.begin() && storage.append(sample) && storage.flush() &&
                 storage.rows == 1,
             "storage interface supports append and flush");
+    FakeStorage failedBegin(FakeStorage::Failure::Begin);
+    require(!failedBegin.begin() &&
+                failedBegin.lastError() == "injected SD begin failure",
+            "storage interface reports mocked initialization failures");
+    FakeStorage failedAppend(FakeStorage::Failure::Append);
+    require(failedAppend.begin() && !failedAppend.append(sample) &&
+                failedAppend.lastError() == "injected SD write failure",
+            "storage interface reports mocked write failures");
+    FakeStorage failedFlush(FakeStorage::Failure::Flush);
+    require(failedFlush.begin() && failedFlush.append(sample) &&
+                !failedFlush.flush() &&
+                failedFlush.lastError() == "injected SD flush failure",
+            "storage interface reports mocked flush failures");
     FakeTimeSync sync;
     sync.beginSynchronization();
     require(sync.pollSynchronization() == true,
@@ -819,9 +1413,49 @@ void testUpdateStateMachineAndFailureCases() {
         makeManifest(firmware, "1.0.0"));
     requireFailedUpdateContinuesMonitoring(sameVersion, true, "same-version");
 
-    auto interrupted = makeUpdater(verifier, firmware, successManifest, 0);
+    auto interrupted = makeUpdater(verifier, firmware, successManifest, 5);
     requireFailedUpdateContinuesMonitoring(interrupted, true,
                                            "interrupted-download");
+
+    auto oversizedManifest = makeManifest(firmware);
+    const std::string declaredSize =
+        "size=" + std::to_string(firmware.size());
+    auto abovePreviousSlotManifest = oversizedManifest;
+    abovePreviousSlotManifest.replace(
+        abovePreviousSlotManifest.find(declaredSize), declaredSize.size(),
+        "size=" + std::to_string(0x1B0000 + 1));
+    auto abovePreviousSlot =
+        makeUpdater(verifier, firmware, abovePreviousSlotManifest);
+    abovePreviousSlot->tick(0, true, true, true);
+    abovePreviousSlot->tick(1, true, true, true);
+    require(abovePreviousSlot->state() == UpdateState::Downloading,
+            "manifest size above the previous slot limit is accepted");
+
+    oversizedManifest.replace(
+        oversizedManifest.find(declaredSize), declaredSize.size(),
+        "size=" + std::to_string(kEsp32C3OtaSlotBytes + 1));
+    auto oversized =
+        makeUpdater(verifier, firmware, oversizedManifest);
+    requireFailedUpdateContinuesMonitoring(oversized, true,
+                                           "oversized-image");
+
+    auto oversizedDownload = firmware;
+    oversizedDownload.push_back(0);
+    auto extraBytes = makeUpdater(verifier, oversizedDownload, successManifest);
+    requireFailedUpdateContinuesMonitoring(extraBytes, true,
+                                           "oversized-download");
+
+    auto failedWrite = makeUpdater(
+        verifier, firmware, successManifest, std::nullopt,
+        SimulatedUpdateFailure::FlashWrite);
+    requireFailedUpdateContinuesMonitoring(failedWrite, true,
+                                           "flash-write-failure");
+
+    auto failedFinalize = makeUpdater(
+        verifier, firmware, successManifest, std::nullopt,
+        SimulatedUpdateFailure::Finalize);
+    requireFailedUpdateContinuesMonitoring(failedFinalize, true,
+                                           "finalize-failure");
 
     auto offline = makeUpdater(verifier, firmware, successManifest);
     requireFailedUpdateContinuesMonitoring(offline, false, "wifi-offline");
@@ -832,16 +1466,20 @@ void testUpdateStateMachineAndFailureCases() {
     require(offline->state() == UpdateState::Checking,
             "update check is rescheduled on the simulated hourly clock");
 
-    auto rollback = makeUpdater(verifier, firmware, successManifest);
+    auto storageUnavailable = makeUpdater(verifier, firmware, successManifest);
     for (std::uint64_t now = 0;
          now < 20 &&
-         rollback->state() != UpdateState::InstalledPendingConfirm;
+         storageUnavailable->state() != UpdateState::InstalledPendingConfirm;
          ++now) {
-        rollback->tick(now, true, true, true);
+        storageUnavailable->tick(now, true, true, true);
     }
-    rollback->tick(20, false, false, true);
-    require(rollback->state() == UpdateState::RolledBack,
-            "failed SD startup selects simulated rollback");
+    storageUnavailable->tick(20, false, false, true);
+    require(storageUnavailable->state() ==
+                UpdateState::InstalledPendingConfirm,
+            "unavailable storage does not reject a valid monitoring startup");
+    storageUnavailable->tick(40, false, false, true);
+    require(storageUnavailable->state() == UpdateState::Confirmed,
+            "update confirms when monitoring runs without storage");
 
     auto sensorRollback = makeUpdater(verifier, firmware, successManifest);
     for (std::uint64_t now = 0;
@@ -861,17 +1499,30 @@ int main() {
         {"flow and midnight rollover", testFlowAndRollover},
         {"dashboard APIs, history, and credential privacy",
          testDashboardDataApiAndPrivacy},
+        {"dashboard import format and size validation",
+         testDashboardRejectsCorruptAndOversizedImports},
+        {"SD history, import, and export routes",
+         testSdCsvHistoryImportExportRoutes},
         {"midnight allocation and continuous uptime",
          testMidnightSampleIsLoggedAndUptimeContinues},
         {"CSV and offline Wi-Fi", testCsvAndOfflineSimulation},
+        {"CSV interrupted-write recovery and failures",
+         testCsvLogRecoveryAndWriteFailures},
         {"missing SD and unavailable clock",
          testMissingSdContinuesAndClockUnavailable},
         {"barn flow profile", testBarnFlowProfile},
         {"restart and recovery", testStateRecoveryAndRestart},
+        {"state import and transactional export safety",
+         testStateImportAndAtomicSafety},
         {"multi-day totals and uptime across restart",
          testMultiDayTotalsAndUptimeAcrossRestart},
         {"clock formatting and version checking",
          testClockFormattingAndVersions},
+        {"Wi-Fi fallback ordering and backoff", testWifiFallbackAndBackoff},
+        {"pressure conversion and sensor range", testPressureConversionAndRange},
+        {"flow pulse-width filtering", testPulseWidthFilter},
+        {"settings import and transactional export safety",
+         testSettingsImportAndTransactionalWrite},
         {"settings store and hardware interfaces",
          testSettingsStoreAndInterfaces},
         {"leak alert timing and gaps", testLeakAlertBehavior},

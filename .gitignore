@@ -27,6 +27,10 @@ secrets.h
 /include/secrets.h
 /include/ota_trust.h
 /ota-signing-private.pem
+*.pem
+*.key
+*.p12
+*.pfx
 secrets.ini
 .env
 .env.*

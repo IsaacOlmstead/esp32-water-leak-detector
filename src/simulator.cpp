@@ -2,6 +2,7 @@
 
 #include "csv_logger.h"
 #include "dashboard.h"
+#include "file_safety.h"
 #include "file_settings_store.h"
 #include "flow_monitor.h"
 #include "leak_detector.h"
@@ -11,7 +12,6 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
-#include <fstream>
 #include <memory>
 #include <stdexcept>
 
@@ -72,7 +72,12 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
     validateConfig(config);
     SimulationResult result;
     if (!config.settingsFile.empty()) {
-        FileSettingsStore(config.settingsFile).save(config.settings);
+        try {
+            FileSettingsStore(config.settingsFile).save(config.settings);
+        } catch (const std::exception& error) {
+            result.persistenceAvailable = false;
+            result.persistenceError = error.what();
+        }
     }
 
     std::filesystem::path stateFile = config.stateFile;
@@ -248,6 +253,21 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
     result.dashboardStatus.bootCount = result.finalState.bootCount;
     result.dashboardStatus.sdStatus =
         result.storageAvailable ? "available" : "unavailable";
+    if (!result.storageAvailable) {
+        result.dashboardStatus.sdError =
+            "Check storage availability; monitoring continued.";
+    }
+    if (config.updateSimulator) {
+        result.updateState = config.updateSimulator->state();
+        result.updateError = config.updateSimulator->lastError();
+        result.dashboardStatus.otaStatus =
+            result.updateError.empty() ? updateStateName(result.updateState)
+                                       : "failed";
+        if (!result.updateError.empty()) {
+            result.dashboardStatus.otaError =
+                "Update not installed; check local diagnostics and retry.";
+        }
+    }
     try {
         std::filesystem::create_directories(config.outputDirectory);
         const DashboardApi dashboard(config.outputDirectory,
@@ -260,21 +280,13 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
             {"chart.js", dashboardChartJs()},
         };
         for (const auto& file : files) {
-            std::ofstream output(config.outputDirectory / file.first,
-                                 std::ios::binary | std::ios::trunc);
-            output << file.second;
-            if (!output) {
-                throw std::runtime_error(std::string("cannot write dashboard file: ") +
-                                         file.first);
-            }
+            file_safety::writeAtomically(
+                config.outputDirectory / file.first, file.second,
+                std::string("dashboard file ") + file.first);
         }
     } catch (const std::exception& error) {
         result.dashboardAvailable = false;
         result.dashboardError = error.what();
-    }
-    if (config.updateSimulator) {
-        result.updateState = config.updateSimulator->state();
-        result.updateError = config.updateSimulator->lastError();
     }
     return result;
 }

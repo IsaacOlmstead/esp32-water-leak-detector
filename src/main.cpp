@@ -2,12 +2,31 @@
 
 #include <Arduino.h>
 #include <ESPmDNS.h>
+#include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <atomic>
+#include <cmath>
 #include <cstring>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <time.h>
 
+#include "config.h"
 #include "dashboard_assets.h"
+#include "esp32_adapters.h"
+#include "flow_monitor.h"
+#include "leak_detector.h"
 #include "ota_updater.h"
+#include "pressure_sensor.h"
+#include "sd_csv_api.h"
+#include "wifi_failover.h"
+
+#if __has_include("ota_trust.h")
+#include "ota_trust.h"
+#else
+#include "ota_trust.example.h"
+#endif
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -19,9 +38,415 @@
 #define WATER_MDNS_HOSTNAME "barn-water"
 #endif
 
+#ifndef WATER_FIRMWARE_VERSION
+#define WATER_FIRMWARE_VERSION "1.0.0"
+#endif
+
+#ifndef WATER_WIFI_BACKUP_SSID
+#define WATER_WIFI_BACKUP_SSID "J&J"
+#endif
+
+#ifndef WATER_WIFI_BACKUP_PASSWORD
+#define WATER_WIFI_BACKUP_PASSWORD ""
+#endif
+
+#ifndef WATER_STORAGE_API_TOKEN
+#define WATER_STORAGE_API_TOKEN ""
+#endif
+
+#if !defined(CONFIG_APP_ROLLBACK_ENABLE)
+#error "OTA updates require ESP-IDF application rollback support"
+#endif
+
+extern "C" bool verifyRollbackLater() {
+    return true;
+}
+
 namespace {
+struct RuntimeStatus {
+    double flowRateLitersPerMinute = 0.0;
+    double todayLiters = 0.0;
+    double lifetimeLiters = 0.0;
+    bool leakAlert = false;
+    double pressurePsi = 0.0;
+    bool pressureSampled = false;
+    bool pressureValid = false;
+    std::uint64_t uptimeSeconds = 0;
+    std::uint64_t bootCount = 0;
+    char lastUpdated[32]{};
+};
+
+struct MonitorContext {
+    MonitorSettings settings;
+    PersistedState initialState;
+    bool sensorReady = false;
+};
+
 WebServer webServer(80);
 bool mdnsStarted = false;
+std::atomic<bool> sdMounted{false};
+std::atomic<bool> sdLoggingDegraded{false};
+std::atomic<bool> sensorReady{false};
+std::atomic<bool> networkTaskReady{false};
+std::atomic<bool> monitorTaskReady{false};
+std::atomic<WifiPublicStatus> wifiStatus{WifiPublicStatus::WaitingForPrimary};
+RuntimeStatus runtimeStatus;
+MonitorContext monitorContext;
+QueueHandle_t storageQueue = nullptr;
+SemaphoreHandle_t sdAccessMutex = nullptr;
+portMUX_TYPE runtimeStatusMux = portMUX_INITIALIZER_UNLOCKED;
+
+struct QueuedMeasurement {
+    double flowRateLitersPerMinute;
+    double totalVolumeLiters;
+    double dailyVolumeLiters;
+    double dailyChangeLiters;
+    std::uint64_t pulseCount;
+    std::uint64_t uptimeSeconds;
+    std::uint64_t bootCount;
+    bool clockAvailable;
+    bool wifiConnected;
+    char timestamp[32];
+    char localDate[11];
+    char sensorError[96];
+    char leakEvent[8];
+};
+
+template <std::size_t Size>
+void copyBounded(char (&destination)[Size], const std::string& source) {
+    std::strncpy(destination, source.c_str(), Size - 1);
+    destination[Size - 1] = '\0';
+}
+
+QueuedMeasurement queuedMeasurement(const Measurement& measurement) {
+    QueuedMeasurement queued{};
+    queued.flowRateLitersPerMinute = measurement.flowRateLitersPerMinute;
+    queued.totalVolumeLiters = measurement.totalVolumeLiters;
+    queued.dailyVolumeLiters = measurement.dailyVolumeLiters;
+    queued.dailyChangeLiters = measurement.dailyChangeLiters;
+    queued.pulseCount = measurement.pulseCount;
+    queued.uptimeSeconds = measurement.uptimeSeconds;
+    queued.bootCount = measurement.bootCount;
+    queued.clockAvailable = measurement.clockAvailable;
+    queued.wifiConnected = measurement.wifiConnected;
+    copyBounded(queued.timestamp, measurement.timestamp);
+    copyBounded(queued.localDate, measurement.localDate);
+    copyBounded(queued.sensorError, measurement.sensorError);
+    copyBounded(queued.leakEvent, measurement.leakEvent);
+    return queued;
+}
+
+Measurement measurementFromQueue(const QueuedMeasurement& queued) {
+    Measurement measurement;
+    measurement.flowRateLitersPerMinute = queued.flowRateLitersPerMinute;
+    measurement.totalVolumeLiters = queued.totalVolumeLiters;
+    measurement.dailyVolumeLiters = queued.dailyVolumeLiters;
+    measurement.dailyChangeLiters = queued.dailyChangeLiters;
+    measurement.pulseCount = queued.pulseCount;
+    measurement.uptimeSeconds = queued.uptimeSeconds;
+    measurement.bootCount = queued.bootCount;
+    measurement.clockAvailable = queued.clockAvailable;
+    measurement.wifiConnected = queued.wifiConnected;
+    measurement.timestamp = queued.timestamp;
+    measurement.localDate = queued.localDate;
+    measurement.sensorError = queued.sensorError;
+    measurement.leakEvent = queued.leakEvent;
+    return measurement;
+}
+
+bool validPersistedState(const PersistedState& state) {
+    if (!std::isfinite(state.totalVolumeLiters) ||
+        !std::isfinite(state.dailyVolumeLiters) ||
+        state.totalVolumeLiters < 0.0 || state.dailyVolumeLiters < 0.0) {
+        return false;
+    }
+    if (state.localDate.empty()) {
+        return true;
+    }
+    try {
+        (void)parseIso8601Utc(state.localDate + "T00:00:00Z");
+        return true;
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+}
+
+PersistedState loadPersistedState() {
+    PersistedState state;
+    Preferences preferences;
+    if (!preferences.begin("water-monitor", false)) {
+        Serial.println("NVS state unavailable; using zeroed monitor totals");
+        state.bootCount = 1;
+        return state;
+    }
+
+    state.totalVolumeLiters = preferences.getDouble("total_l", 0.0);
+    state.dailyVolumeLiters = preferences.getDouble("daily_l", 0.0);
+    state.localDate = preferences.getString("local_date", "").c_str();
+    state.bootCount = preferences.getULong64("boot_count", 0) + 1;
+    const std::size_t savedBootCount =
+        preferences.putULong64("boot_count", state.bootCount);
+    preferences.end();
+
+    if (savedBootCount == 0) {
+        Serial.println("NVS boot count could not be saved");
+    }
+    if (!validPersistedState(state)) {
+        Serial.println("NVS monitor state was invalid; resetting totals");
+        state.totalVolumeLiters = 0.0;
+        state.dailyVolumeLiters = 0.0;
+        state.localDate.clear();
+    }
+    return state;
+}
+
+bool savePersistedState(const PersistedState& state) {
+    Preferences preferences;
+    if (!preferences.begin("water-monitor", false)) {
+        return false;
+    }
+    const std::size_t totalSaved =
+        preferences.putDouble("total_l", state.totalVolumeLiters);
+    const std::size_t dailySaved =
+        preferences.putDouble("daily_l", state.dailyVolumeLiters);
+    const bool dateSaved =
+        state.localDate.empty()
+            ? (!preferences.isKey("local_date") ||
+               preferences.remove("local_date"))
+            : preferences.putString("local_date", state.localDate.c_str()) !=
+                  0;
+    preferences.end();
+    return totalSaved != 0 && dailySaved != 0 && dateSaved;
+}
+
+RuntimeStatus currentRuntimeStatus() {
+    portENTER_CRITICAL(&runtimeStatusMux);
+    const RuntimeStatus snapshot = runtimeStatus;
+    portEXIT_CRITICAL(&runtimeStatusMux);
+    return snapshot;
+}
+
+void updateRuntimeStatus(const Measurement& measurement, bool leakAlertActive,
+                         const PressureReading& pressure) {
+    portENTER_CRITICAL(&runtimeStatusMux);
+    runtimeStatus.flowRateLitersPerMinute =
+        measurement.flowRateLitersPerMinute;
+    runtimeStatus.todayLiters = measurement.dailyVolumeLiters;
+    runtimeStatus.lifetimeLiters = measurement.totalVolumeLiters;
+    runtimeStatus.leakAlert = leakAlertActive;
+    runtimeStatus.pressurePsi = pressure.pressurePsi;
+    runtimeStatus.pressureSampled = true;
+    runtimeStatus.pressureValid = pressure.valid;
+    runtimeStatus.uptimeSeconds = measurement.uptimeSeconds;
+    runtimeStatus.bootCount = measurement.bootCount;
+    std::memset(runtimeStatus.lastUpdated, 0,
+                sizeof(runtimeStatus.lastUpdated));
+    if (measurement.timestamp != "unavailable") {
+        std::strncpy(runtimeStatus.lastUpdated, measurement.timestamp.c_str(),
+                     sizeof(runtimeStatus.lastUpdated) - 1);
+    }
+    portEXIT_CRITICAL(&runtimeStatusMux);
+}
+
+PressureReading samplePressureSensor() {
+    std::uint64_t totalMilliVolts = 0;
+    for (std::uint8_t sample = 0;
+         sample < PressureConfig::kSamplesPerReading; ++sample) {
+        totalMilliVolts += analogReadMilliVolts(HardwarePins::kPressureAdcPin);
+    }
+    const auto averageMilliVolts = static_cast<std::uint32_t>(
+        totalMilliVolts / PressureConfig::kSamplesPerReading);
+    return pressureFromAdcMilliVolts(averageMilliVolts);
+}
+
+void monitorTask(void*) {
+    MonitorSettings settings = monitorContext.settings;
+    FlowMonitor monitor(settings, monitorContext.initialState);
+    LeakDetector leakDetector(settings);
+    PulseCounter& pulseCounter = esp32PulseCounter();
+    Clock& clock = esp32Clock();
+    bool leakAlertActive = false;
+    std::uint64_t lastPersistedUptime = 0;
+    std::string lastPersistAttemptDate = monitor.state().localDate;
+    TickType_t lastWake = xTaskGetTickCount();
+    monitorTaskReady.store(true, std::memory_order_release);
+
+    for (;;) {
+        vTaskDelayUntil(&lastWake,
+                        pdMS_TO_TICKS(settings.sampleIntervalSeconds * 1000U));
+        const std::uint64_t uptimeSeconds = clock.uptimeSeconds();
+        const auto utcTimeSeconds = clock.utcTimeSeconds();
+        Measurement measurement = monitor.recordSample(
+            pulseCounter.takePulseCount(), settings.sampleIntervalSeconds,
+            utcTimeSeconds, uptimeSeconds,
+            WiFi.status() == WL_CONNECTED,
+            sensorReady.load(std::memory_order_relaxed)
+                ? std::string{}
+                : pulseCounter.lastError());
+        const PressureReading pressure = samplePressureSensor();
+        if (!pressure.valid) {
+            if (!measurement.sensorError.empty()) {
+                measurement.sensorError += "; ";
+            }
+            measurement.sensorError +=
+                "pressure sensor voltage is outside the 0.5-4.5 V range";
+            Serial.printf(
+                "Pressure sensor fault: measured %.3f V after divider correction\n",
+                pressure.sensorVoltage);
+        }
+        measurement.bootCount = monitor.state().bootCount;
+
+        const std::uint64_t intervalStart =
+            uptimeSeconds > settings.sampleIntervalSeconds
+                ? uptimeSeconds - settings.sampleIntervalSeconds
+                : 0;
+        const LeakEvent leakEvent = leakDetector.update(
+            measurement.flowRateLitersPerMinute, intervalStart, uptimeSeconds);
+        if (leakEvent == LeakEvent::Started) {
+            measurement.leakEvent = "start";
+            leakAlertActive = true;
+            Serial.println("Leak alert started");
+        } else if (leakEvent == LeakEvent::Ended) {
+            measurement.leakEvent = "end";
+            leakAlertActive = false;
+            Serial.println("Leak alert ended");
+        }
+        updateRuntimeStatus(measurement, leakAlertActive, pressure);
+
+        const QueuedMeasurement queued = queuedMeasurement(measurement);
+        if (storageQueue == nullptr ||
+            xQueueSend(storageQueue, &queued, 0) != pdTRUE) {
+            sdMounted.store(false, std::memory_order_relaxed);
+            sdLoggingDegraded.store(true, std::memory_order_relaxed);
+            Serial.println(
+                "SD log queue full; sample dropped while monitoring continues");
+        }
+
+        const bool dateChanged =
+            monitor.state().localDate != lastPersistAttemptDate;
+        if (uptimeSeconds - lastPersistedUptime >= 60 || dateChanged) {
+            const bool saved = savePersistedState(monitor.state());
+            lastPersistedUptime = uptimeSeconds;
+            lastPersistAttemptDate = monitor.state().localDate;
+            if (!saved) {
+                Serial.println("NVS monitor state save failed");
+            }
+        }
+    }
+}
+
+void storageTask(void*) {
+    Storage& storage = esp32Storage();
+    bool mounted = false;
+    std::uint32_t nextMountAttempt = millis();
+    for (;;) {
+        const std::uint32_t now = millis();
+        if (!mounted &&
+            static_cast<std::int32_t>(now - nextMountAttempt) >= 0) {
+            if (xSemaphoreTake(sdAccessMutex, portMAX_DELAY) == pdTRUE) {
+                mounted = storage.begin();
+                xSemaphoreGive(sdAccessMutex);
+            }
+            sdMounted.store(mounted, std::memory_order_relaxed);
+            if (mounted) {
+                Serial.println("SD card mounted; measurement logging enabled");
+            } else {
+                Serial.print("SD card unavailable: ");
+                Serial.println(storage.lastError().c_str());
+            }
+            nextMountAttempt = now + 30000U;
+        }
+
+        if (!mounted) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+
+        QueuedMeasurement queued{};
+        if (xQueueReceive(storageQueue, &queued,
+                          pdMS_TO_TICKS(500)) != pdTRUE) {
+            continue;
+        }
+        const Measurement measurement = measurementFromQueue(queued);
+        bool appendSucceeded = false;
+        if (xSemaphoreTake(sdAccessMutex, portMAX_DELAY) == pdTRUE) {
+            appendSucceeded =
+                storage.append(measurement) && storage.flush();
+            xSemaphoreGive(sdAccessMutex);
+        }
+        if (!appendSucceeded) {
+            mounted = false;
+            sdMounted.store(false, std::memory_order_relaxed);
+            sdLoggingDegraded.store(true, std::memory_order_relaxed);
+            Serial.print("SD logging failed; monitoring continues: ");
+            Serial.println(storage.lastError().c_str());
+            nextMountAttempt = millis() + 30000U;
+        } else {
+            sdMounted.store(true, std::memory_order_relaxed);
+        }
+    }
+}
+
+void rollbackPendingOta(const char* reason) {
+    Serial.print("OTA boot validation failed: ");
+    Serial.println(reason);
+    setOtaStatus(OtaPublicStatus::Failed, OtaPublicError::BootValidation);
+    const esp_err_t result = esp_ota_mark_app_invalid_rollback_and_reboot();
+    if (result != ESP_OK) {
+        Serial.printf("OTA rollback request failed: %s\n",
+                      esp_err_to_name(result));
+    }
+    ESP.restart();
+}
+
+bool validateOtaBoot(bool essentialTasksStarted) {
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    if (running == nullptr) {
+        Serial.println("OTA running partition is unavailable");
+        setOtaStatus(OtaPublicStatus::Failed,
+                     OtaPublicError::BootValidation);
+        return false;
+    }
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    const esp_err_t stateResult = esp_ota_get_state_partition(running, &state);
+
+    if (stateResult == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY) {
+        setOtaStatus(OtaPublicStatus::Validating);
+        if (!essentialTasksStarted) {
+            rollbackPendingOta(
+                "required network or monitoring task did not start");
+            return false;
+        }
+        const esp_err_t result = esp_ota_mark_app_valid_cancel_rollback();
+        if (result != ESP_OK) {
+            Serial.printf("OTA validation confirmation failed: %s\n",
+                          esp_err_to_name(result));
+            rollbackPendingOta("could not confirm the new image");
+            return false;
+        }
+        Serial.println("OTA boot validation passed");
+        setOtaStatus(OtaPublicStatus::Confirmed);
+        return true;
+    }
+
+    if (stateResult != ESP_OK && stateResult != ESP_ERR_NOT_FOUND) {
+        Serial.printf("OTA image state could not be read: %s\n",
+                      esp_err_to_name(stateResult));
+        rollbackPendingOta("could not read the running image state");
+        return false;
+    }
+    if (!essentialTasksStarted) {
+        setOtaStatus(OtaPublicStatus::Failed, OtaPublicError::ServiceStart);
+        return false;
+    }
+    if (esp_ota_get_last_invalid_partition() != nullptr) {
+        setOtaStatus(OtaPublicStatus::RolledBack,
+                     OtaPublicError::BootValidation);
+        return true;
+    }
+    setOtaStatus(OtaPublicStatus::Ready);
+    return true;
+}
 
 bool validDate(const String& date) {
     if (date.length() != 10 || date[4] != '-' || date[7] != '-') {
@@ -47,7 +472,43 @@ void sendBadRequest(const char* message) {
                    String("{\"error\":\"") + message + "\"}");
 }
 
+class SdAccessGuard {
+public:
+    SdAccessGuard()
+        : locked_(sdAccessMutex != nullptr &&
+                  xSemaphoreTake(sdAccessMutex, pdMS_TO_TICKS(5000)) ==
+                      pdTRUE) {}
+
+    ~SdAccessGuard() {
+        if (locked_) {
+            xSemaphoreGive(sdAccessMutex);
+        }
+    }
+
+    bool locked() const { return locked_; }
+
+private:
+    bool locked_;
+};
+
+bool requireStorageApiToken() {
+    if (WATER_STORAGE_API_TOKEN[0] == '\0') {
+        webServer.send(503, "application/json",
+                       "{\"error\":\"storage API is disabled\"}");
+        return false;
+    }
+    if (!validStorageApiToken(WATER_STORAGE_API_TOKEN,
+                              webServer.header("X-Storage-Token").c_str())) {
+        webServer.send(401, "application/json",
+                       "{\"error\":\"storage API authorization required\"}");
+        return false;
+    }
+    return true;
+}
+
 void setupDashboardRoutes() {
+    const char* requestHeaders[] = {"X-Storage-Token"};
+    webServer.collectHeaders(requestHeaders, 1);
     webServer.on("/", HTTP_GET, [] {
         webServer.send(200, "text/html; charset=utf-8", dashboardIndexHtml());
     });
@@ -56,12 +517,67 @@ void setupDashboardRoutes() {
                        dashboardChartJs());
     });
     webServer.on("/api/status", HTTP_GET, [] {
-        webServer.send(
-            200, "application/json",
-            "{\"flow_rate_lpm\":0,\"today_liters\":0,\"lifetime_liters\":0,"
-            "\"leak_alert\":false,\"uptime_seconds\":0,\"boot_count\":0,"
-            "\"firmware_version\":\"UNVERIFIED\","
-            "\"sd_status\":\"unavailable\",\"last_updated\":\"\"}");
+        const OtaStatusSnapshot ota = otaStatusSnapshot();
+        const bool mounted = sdMounted.load(std::memory_order_relaxed);
+        const bool degraded =
+            sdLoggingDegraded.load(std::memory_order_relaxed);
+        const RuntimeStatus status = currentRuntimeStatus();
+        String body = "{\"flow_rate_lpm\":";
+        body += String(status.flowRateLitersPerMinute, 6);
+        body += ",\"today_liters\":";
+        body += String(status.todayLiters, 6);
+        body += ",\"lifetime_liters\":";
+        body += String(status.lifetimeLiters, 6);
+        body += ",\"leak_alert\":";
+        body += status.leakAlert ? "true" : "false";
+        body += ",\"pressure_psi\":";
+        body += status.pressureSampled && status.pressureValid
+                    ? String(status.pressurePsi, 2)
+                    : "null";
+        body += ",\"pressure_status\":\"";
+        body += !status.pressureSampled
+                    ? "initializing"
+                    : status.pressureValid ? "normal" : "fault";
+        body += "\",\"pressure_error\":\"";
+        body += status.pressureSampled && !status.pressureValid
+                    ? "Check sensor power, signal, and divider wiring."
+                    : "";
+        body += ",\"uptime_seconds\":";
+        body += String(static_cast<unsigned long long>(status.uptimeSeconds));
+        body += ",\"boot_count\":";
+        body += String(static_cast<unsigned long long>(status.bootCount));
+        body += ",\"firmware_version\":\"" WATER_FIRMWARE_VERSION
+                "\",\"wifi_status\":\"";
+        body += wifiPublicStatusText(
+            wifiStatus.load(std::memory_order_relaxed));
+        body += "\",\"sensor_status\":\"";
+        body += sensorReady.load(std::memory_order_relaxed) ? "configured"
+                                                            : "unavailable";
+        body += "\",\"sensor_error\":\"";
+        body += sensorReady.load(std::memory_order_relaxed)
+                    ? ""
+                    : "Check the flow-sensor signal and configured input.";
+        body += "\",\"sd_status\":\"";
+        body += mounted ? (degraded ? "degraded" : "mounted")
+                        : "unavailable";
+        body += "\",\"sd_message\":\"";
+        body += mounted
+                    ? (degraded ? "Some samples may not have been logged."
+                                : "Measurement logging is active.")
+                    : "";
+        body += "\",\"sd_error\":\"";
+        body += mounted
+                    ? (degraded ? "Check card status and local serial logs."
+                                : "")
+                    : "Check card seating, power, and FAT format.";
+        body += "\",\"ota_status\":\"";
+        body += otaStatusText(ota.status);
+        body += "\",\"ota_error\":\"";
+        body += otaErrorText(ota.error);
+        body += "\",\"last_updated\":\"";
+        body += status.lastUpdated;
+        body += "\"}";
+        webServer.send(200, "application/json", body);
     });
     webServer.on("/api/history", HTTP_GET, [] {
         if (webServer.args() != 1 || webServer.argName(0) != "range" ||
@@ -69,10 +585,30 @@ void setupDashboardRoutes() {
             sendBadRequest("range must be 24h or 14d");
             return;
         }
-        webServer.send(
-            200, "application/json",
-            "{\"range\":\"" + webServer.arg(0) +
-                "\",\"points\":[],\"daily_totals\":[]}");
+        if (!sdMounted.load(std::memory_order_relaxed)) {
+            webServer.send(503, "application/json",
+                           "{\"error\":\"SD history is unavailable\"}");
+            return;
+        }
+        SdAccessGuard guard;
+        if (!guard.locked()) {
+            webServer.send(503, "application/json",
+                           "{\"error\":\"SD storage is busy; retry\"}");
+            return;
+        }
+        try {
+            SdCsvApi api(esp32CsvStore());
+            const RuntimeStatus status = currentRuntimeStatus();
+            webServer.send(
+                200, "application/json",
+                String(api.historyJson(webServer.arg(0).c_str(),
+                                       status.lastUpdated)
+                          .c_str()));
+        } catch (const std::exception& error) {
+            Serial.printf("SD history request failed: %s\n", error.what());
+            webServer.send(500, "application/json",
+                           "{\"error\":\"could not read SD history\"}");
+        }
     });
     webServer.on("/api/day", HTTP_GET, [] {
         if (webServer.args() != 1 || webServer.argName(0) != "date" ||
@@ -80,9 +616,108 @@ void setupDashboardRoutes() {
             sendBadRequest("date must be a valid YYYY-MM-DD date");
             return;
         }
-        webServer.send(200, "application/json",
-                       "{\"date\":\"" + webServer.arg(0) +
-                           "\",\"samples\":[],\"total_liters\":0}");
+        if (!requireStorageApiToken()) {
+            return;
+        }
+        if (!sdMounted.load(std::memory_order_relaxed)) {
+            webServer.send(503, "application/json",
+                           "{\"error\":\"SD history is unavailable\"}");
+            return;
+        }
+        SdAccessGuard guard;
+        if (!guard.locked()) {
+            webServer.send(503, "application/json",
+                           "{\"error\":\"SD storage is busy; retry\"}");
+            return;
+        }
+        try {
+            SdCsvApi api(esp32CsvStore());
+            webServer.send(
+                200, "application/json",
+                String(api.dayJson(webServer.arg(0).c_str()).c_str()));
+        } catch (const std::exception& error) {
+            Serial.printf("SD day request failed: %s\n", error.what());
+            webServer.send(500, "application/json",
+                           "{\"error\":\"could not read SD daily log\"}");
+        }
+    });
+    webServer.on("/api/export", HTTP_GET, [] {
+        if (webServer.args() != 1 || webServer.argName(0) != "date" ||
+            !validDate(webServer.arg(0))) {
+            sendBadRequest("date must be a valid YYYY-MM-DD date");
+            return;
+        }
+        if (!requireStorageApiToken()) {
+            return;
+        }
+        if (!sdMounted.load(std::memory_order_relaxed)) {
+            webServer.send(503, "application/json",
+                           "{\"error\":\"SD export is unavailable\"}");
+            return;
+        }
+        SdAccessGuard guard;
+        if (!guard.locked()) {
+            webServer.send(503, "application/json",
+                           "{\"error\":\"SD storage is busy; retry\"}");
+            return;
+        }
+        try {
+            SdCsvApi api(esp32CsvStore());
+            const std::string date = webServer.arg(0).c_str();
+            const std::string contents = api.exportCsv(date);
+            webServer.sendHeader(
+                "Content-Disposition",
+                String("attachment; filename=water_") + date.c_str() +
+                    ".csv");
+            webServer.send(200, "text/csv; charset=utf-8",
+                           String(contents.c_str()));
+        } catch (const std::invalid_argument& error) {
+            sendBadRequest(error.what());
+        } catch (const std::exception& error) {
+            Serial.printf("SD export failed: %s\n", error.what());
+            webServer.send(500, "application/json",
+                           "{\"error\":\"could not export SD daily log\"}");
+        }
+    });
+    webServer.on("/api/import", HTTP_POST, [] {
+        if (!requireStorageApiToken()) {
+            return;
+        }
+        if (webServer.args() != 2 || !webServer.hasArg("date") ||
+            !webServer.hasArg("plain") ||
+            !validDate(webServer.arg("date"))) {
+            sendBadRequest("provide date=YYYY-MM-DD and a CSV request body");
+            return;
+        }
+        const String body = webServer.arg("plain");
+        if (body.length() > SdCsvApi::kMaxImportBytes) {
+            webServer.send(413, "application/json",
+                           "{\"error\":\"CSV import exceeds 32 KiB\"}");
+            return;
+        }
+        if (!sdMounted.load(std::memory_order_relaxed)) {
+            webServer.send(503, "application/json",
+                           "{\"error\":\"SD import is unavailable\"}");
+            return;
+        }
+        SdAccessGuard guard;
+        if (!guard.locked()) {
+            webServer.send(503, "application/json",
+                           "{\"error\":\"SD storage is busy; retry\"}");
+            return;
+        }
+        try {
+            SdCsvApi api(esp32CsvStore());
+            api.importCsv(webServer.arg("date").c_str(), body.c_str());
+            webServer.send(201, "application/json",
+                           "{\"status\":\"imported\"}");
+        } catch (const std::invalid_argument& error) {
+            sendBadRequest(error.what());
+        } catch (const std::exception& error) {
+            Serial.printf("SD import failed: %s\n", error.what());
+            webServer.send(500, "application/json",
+                           "{\"error\":\"could not import SD daily log\"}");
+        }
     });
     webServer.onNotFound([] {
         if (webServer.uri().startsWith("/api/")) {
@@ -95,16 +730,46 @@ void setupDashboardRoutes() {
 
 void networkTask(void*) {
     WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(true);
-    if (strlen(WATER_WIFI_SSID) != 0) {
-        WiFi.begin(WATER_WIFI_SSID, WATER_WIFI_PASSWORD);
-    } else {
-        Serial.println("UNVERIFIED: Wi-Fi credentials are not configured");
-    }
+    WiFi.setAutoReconnect(false);
     setupDashboardRoutes();
     webServer.begin();
+    networkTaskReady.store(true, std::memory_order_release);
+    WifiFailover failover;
+    bool timeSyncStarted = false;
     for (;;) {
+        const bool connected = WiFi.status() == WL_CONNECTED;
+        const std::uint32_t now = millis();
+        const auto attempt = failover.poll(now, connected);
+        wifiStatus.store(failover.status(connected),
+                         std::memory_order_relaxed);
+        if (attempt.has_value()) {
+            WiFi.disconnect(false, false);
+            if (*attempt == WifiNetwork::Primary) {
+                if (strlen(WATER_WIFI_SSID) == 0) {
+                    Serial.println(
+                        "Primary Wi-Fi SSID is not configured in secrets.h");
+                    failover.failAttempt(millis());
+                } else {
+                    WiFi.begin(WATER_WIFI_SSID, WATER_WIFI_PASSWORD);
+                }
+            } else if (strlen(WATER_WIFI_BACKUP_SSID) == 0 ||
+                       strlen(WATER_WIFI_BACKUP_PASSWORD) == 0) {
+                Serial.println(
+                    "Backup Wi-Fi credentials are not configured in secrets.h");
+                failover.failAttempt(millis());
+            } else {
+                WiFi.begin(WATER_WIFI_BACKUP_SSID,
+                           WATER_WIFI_BACKUP_PASSWORD);
+            }
+            wifiStatus.store(failover.status(false),
+                             std::memory_order_relaxed);
+        }
+
         webServer.handleClient();
+        if (WiFi.status() == WL_CONNECTED && !timeSyncStarted) {
+            configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
+            timeSyncStarted = true;
+        }
         if (WiFi.status() == WL_CONNECTED && !mdnsStarted) {
             if (MDNS.begin(WATER_MDNS_HOSTNAME)) {
                 MDNS.addService("http", "tcp", 80);
@@ -118,6 +783,8 @@ void networkTask(void*) {
                 Serial.println("UNVERIFIED: mDNS startup failed");
             }
         }
+        wifiStatus.store(failover.status(WiFi.status() == WL_CONNECTED),
+                         std::memory_order_relaxed);
         taskYIELD();
     }
 }
@@ -125,9 +792,66 @@ void networkTask(void*) {
 
 void setup() {
     Serial.begin(115200);
-    Serial.println("ESP32-C3 dashboard network scaffold (UNVERIFIED)");
-    xTaskCreate(networkTask, "water-web", 6144, nullptr, 1, nullptr);
-    startOtaUpdater();
+    Serial.println("ESP32-C3 water monitor starting (hardware UNVERIFIED)");
+    pinMode(HardwarePins::kPressureAdcPin, INPUT);
+    try {
+        monitorContext.settings =
+            esp32SettingsStore().load(monitorContext.settings);
+    } catch (const std::exception& error) {
+        Serial.print("Stored settings unavailable; using defaults: ");
+        Serial.println(error.what());
+    }
+    monitorContext.settings.validate();
+    monitorContext.initialState = loadPersistedState();
+    PulseCounter& pulseCounter = esp32PulseCounter();
+    monitorContext.sensorReady =
+        pulseCounter.begin(monitorContext.settings.minimumPulseWidthMicros);
+    sensorReady.store(monitorContext.sensorReady,
+                      std::memory_order_relaxed);
+    if (!monitorContext.sensorReady) {
+        Serial.print("Flow sensor input unavailable: ");
+        Serial.println(pulseCounter.lastError().c_str());
+    }
+
+    const bool networkStarted =
+        xTaskCreate(networkTask, "water-web", 6144, nullptr, 1, nullptr) ==
+        pdPASS;
+    if (!networkStarted) {
+        Serial.println("Dashboard network task could not start");
+    }
+    const bool monitorStarted =
+        xTaskCreate(monitorTask, "water-monitor", 8192, nullptr, 1, nullptr) ==
+        pdPASS;
+    if (!monitorStarted) {
+        Serial.println("Flow monitoring task could not start");
+    }
+    sdAccessMutex = xSemaphoreCreateMutex();
+    storageQueue = sdAccessMutex != nullptr
+                       ? xQueueCreate(12, sizeof(QueuedMeasurement))
+                       : nullptr;
+    const bool storageStarted =
+        storageQueue != nullptr &&
+        xTaskCreate(storageTask, "water-storage", 6144, nullptr, 1, nullptr) ==
+            pdPASS;
+    if (!storageStarted) {
+        sdLoggingDegraded.store(true, std::memory_order_relaxed);
+        Serial.println("SD storage task could not start; monitoring continues");
+    }
+    const std::uint32_t startupCheckStarted = millis();
+    while (networkStarted && monitorStarted &&
+           (!networkTaskReady.load(std::memory_order_acquire) ||
+            !monitorTaskReady.load(std::memory_order_acquire)) &&
+           millis() - startupCheckStarted < 5000U) {
+        delay(10);
+    }
+    const bool bootValidated = validateOtaBoot(
+        networkStarted && monitorStarted &&
+        networkTaskReady.load(std::memory_order_acquire) &&
+        monitorTaskReady.load(std::memory_order_acquire));
+
+    if (bootValidated && !startOtaUpdater()) {
+        setOtaStatus(OtaPublicStatus::Failed, OtaPublicError::ServiceStart);
+    }
 }
 
 void loop() { taskYIELD(); }

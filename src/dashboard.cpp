@@ -1,8 +1,10 @@
 #include "dashboard.h"
 
+#include "csv_format.h"
 #include "flow_monitor.h"
 
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -46,28 +48,47 @@ std::string jsonString(const std::string& value) {
 
 std::vector<std::string> splitCsv(const std::string& line) {
     std::vector<std::string> fields;
-    std::string field;
-    bool quoted = false;
-    for (std::size_t i = 0; i < line.size(); ++i) {
-        const char ch = line[i];
-        if (ch == '"') {
-            if (quoted && i + 1 < line.size() && line[i + 1] == '"') {
-                field += '"';
-                ++i;
-            } else {
-                quoted = !quoted;
+    std::size_t position = 0;
+    while (true) {
+        std::string field;
+        if (position < line.size() && line[position] == '"') {
+            ++position;
+            bool closed = false;
+            while (position < line.size()) {
+                if (line[position] != '"') {
+                    field += line[position++];
+                } else if (position + 1 < line.size() &&
+                           line[position + 1] == '"') {
+                    field += '"';
+                    position += 2;
+                } else {
+                    ++position;
+                    closed = true;
+                    break;
+                }
             }
-        } else if (ch == ',' && !quoted) {
-            fields.push_back(std::move(field));
-            field.clear();
+            if (!closed ||
+                (position < line.size() && line[position] != ',')) {
+                return {};
+            }
         } else {
-            field += ch;
+            while (position < line.size() && line[position] != ',') {
+                if (line[position] == '"') {
+                    return {};
+                }
+                field += line[position++];
+            }
+        }
+        fields.push_back(std::move(field));
+        if (position == line.size()) {
+            break;
+        }
+        ++position;
+        if (position == line.size()) {
+            fields.emplace_back();
+            break;
         }
     }
-    if (quoted) {
-        return {};
-    }
-    fields.push_back(std::move(field));
     return fields;
 }
 
@@ -111,6 +132,44 @@ std::optional<std::int64_t> parseCsvTimestamp(const std::string& value) {
     }
 }
 
+bool parseUnsigned(const std::string& value, std::uint64_t& output) {
+    if (value.empty()) {
+        return false;
+    }
+    const auto result =
+        std::from_chars(value.data(), value.data() + value.size(), output);
+    return result.ec == std::errc{} &&
+           result.ptr == value.data() + value.size();
+}
+
+bool parseCsvRecord(const std::vector<std::string>& fields,
+                    CsvSample& sample) {
+    if (fields.size() != 12 || !parseCsvTimestamp(fields[0])) {
+        return false;
+    }
+    double flow = 0.0;
+    double total = 0.0;
+    double daily = 0.0;
+    double dailyChange = 0.0;
+    std::uint64_t pulseCount = 0;
+    std::uint64_t uptime = 0;
+    std::uint64_t bootCount = 0;
+    if (!parseNumber(fields[1], flow) || flow < 0.0 ||
+        !parseNumber(fields[2], total) || total < 0.0 ||
+        !parseNumber(fields[3], daily) || daily < 0.0 ||
+        !parseNumber(fields[4], dailyChange) || dailyChange < 0.0 ||
+        !parseUnsigned(fields[5], pulseCount) ||
+        !parseUnsigned(fields[6], uptime) ||
+        (fields[7] != "true" && fields[7] != "false") ||
+        !parseUnsigned(fields[10], bootCount) ||
+        (!fields[11].empty() && fields[11] != "start" &&
+         fields[11] != "end")) {
+        return false;
+    }
+    sample = {fields[0], flow, dailyChange};
+    return true;
+}
+
 std::string formatUtc(std::int64_t value) {
     return formatIso8601Local(value, 0);
 }
@@ -143,33 +202,67 @@ void streamDay(const std::filesystem::path& csvPath, Callback callback) {
     if (!exists) {
         return;
     }
-    std::ifstream input(csvPath);
+    const std::uintmax_t fileSize =
+        std::filesystem::file_size(csvPath, fileError);
+    if (fileError) {
+        throw std::runtime_error("cannot inspect daily CSV size: " +
+                                 fileError.message());
+    }
+    if (fileSize > kMaxDailyCsvBytes) {
+        throw std::runtime_error("daily CSV exceeds the size limit: " +
+                                 csvPath.string());
+    }
+    std::ifstream input(csvPath, std::ios::binary);
     if (!input) {
-        throw std::runtime_error("cannot open daily CSV");
+        throw std::runtime_error("cannot open daily CSV: " +
+                                 csvPath.string());
     }
+    std::string failure;
     std::string line;
-    if (!std::getline(input, line)) {
-        return;
+    if (!std::getline(input, line) || input.eof()) {
+        failure = "daily CSV is missing a complete header: " +
+                  csvPath.string();
+    } else {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line != kWaterCsvHeader) {
+            failure = "daily CSV has an unsupported format: " +
+                      csvPath.string();
+        }
     }
-    while (std::getline(input, line)) {
+    while (failure.empty() && std::getline(input, line)) {
+        if (line.size() > kMaxCsvRecordBytes) {
+            failure = "daily CSV record exceeds the size limit: " +
+                      csvPath.string();
+            break;
+        }
         if (input.eof()) {
             break;
+        }
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
         }
         if (line.empty()) {
             continue;
         }
         const auto fields = splitCsv(line);
-        if (fields.size() < 12) {
+        CsvSample sample;
+        if (!parseCsvRecord(fields, sample)) {
             continue;
         }
-        double flow = 0.0;
-        double dailyChange = 0.0;
-        if (!parseNumber(fields[1], flow) || flow < 0.0 ||
-            !parseNumber(fields[4], dailyChange) || dailyChange < 0.0 ||
-            !parseCsvTimestamp(fields[0])) {
-            continue;
-        }
-        callback(CsvSample{fields[0], flow, dailyChange});
+        callback(sample);
+    }
+    if (input.bad() && failure.empty()) {
+        failure = "cannot read daily CSV: " + csvPath.string();
+    }
+    input.clear();
+    input.close();
+    if (input.fail() && failure.empty()) {
+        failure = "cannot close daily CSV: " + csvPath.string();
+    }
+    if (!failure.empty()) {
+        throw std::runtime_error(failure);
     }
 }
 
@@ -211,6 +304,10 @@ std::string DashboardApi::statusJson() const {
            << ",\"boot_count\":" << status_.bootCount
            << ",\"firmware_version\":" << jsonString(status_.firmwareVersion)
            << ",\"sd_status\":" << jsonString(status_.sdStatus)
+           << ",\"sd_message\":" << jsonString(status_.sdMessage)
+           << ",\"sd_error\":" << jsonString(status_.sdError)
+           << ",\"ota_status\":" << jsonString(status_.otaStatus)
+           << ",\"ota_error\":" << jsonString(status_.otaError)
            << ",\"last_updated\":" << jsonString(status_.lastUpdated) << '}';
     return output.str();
 }

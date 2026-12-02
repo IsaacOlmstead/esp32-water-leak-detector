@@ -14,6 +14,10 @@ struct DashboardStatus {
     unsigned long long bootCount = 0;
     std::string firmwareVersion = "1.0.0";
     std::string sdStatus = "unavailable";
+    std::string sdMessage;
+    std::string sdError;
+    std::string otaStatus = "not checked";
+    std::string otaError;
     std::string lastUpdated;
 };
 
