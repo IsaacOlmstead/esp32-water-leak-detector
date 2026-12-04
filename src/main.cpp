@@ -1,3 +1,6 @@
+#include <exception>
+#include <stdexcept>
+
 #if defined(ARDUINO_ARCH_ESP32)
 
 #include <Arduino.h>
@@ -888,9 +891,7 @@ void loop() { taskYIELD(); }
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
-#include <exception>
 #include <iostream>
-#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <type_traits>
