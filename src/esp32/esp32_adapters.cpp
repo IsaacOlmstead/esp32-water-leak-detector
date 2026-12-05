@@ -159,10 +159,11 @@ public:
 
     std::optional<std::int64_t> utcTimeSeconds() const override {
         const std::time_t now = std::time(nullptr);
-        if (now < 1700000000) {
+        const auto timestamp = static_cast<std::int64_t>(now);
+        if (timestamp < 1700000000LL || timestamp > 4102444800LL) {
             return std::nullopt;
         }
-        return static_cast<std::int64_t>(now);
+        return timestamp;
     }
 };
 

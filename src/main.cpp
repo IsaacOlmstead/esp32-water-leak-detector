@@ -10,9 +10,11 @@
 #include <WiFi.h>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
+#include <esp_system.h>
 #include <time.h>
 
 #include "config.h"
@@ -100,6 +102,8 @@ MonitorContext monitorContext;
 QueueHandle_t storageQueue = nullptr;
 SemaphoreHandle_t sdAccessMutex = nullptr;
 portMUX_TYPE runtimeStatusMux = portMUX_INITIALIZER_UNLOCKED;
+
+String dashboardStatusJson();
 
 struct QueuedMeasurement {
     double flowRateLitersPerMinute;
@@ -325,6 +329,8 @@ void monitorTask(void*) {
             Serial.println("Leak alert ended");
         }
         updateRuntimeStatus(measurement, leakAlertActive, pressure);
+        const String statusJson = dashboardStatusJson();
+        Serial.printf("WATER_STATUS_JSON:%s\n", statusJson.c_str());
 
         const QueuedMeasurement queued = queuedMeasurement(measurement);
         if (storageQueue == nullptr ||
@@ -520,6 +526,73 @@ bool requireStorageApiToken() {
     return true;
 }
 
+String dashboardStatusJson() {
+    const OtaStatusSnapshot ota = otaStatusSnapshot();
+    const bool mounted = sdMounted.load(std::memory_order_relaxed);
+    const bool degraded = sdLoggingDegraded.load(std::memory_order_relaxed);
+    const RuntimeStatus status = currentRuntimeStatus();
+    String body = "{\"flow_rate_lpm\":";
+    body += String(status.flowRateLitersPerMinute, 6);
+    body += ",\"today_liters\":";
+    body += String(status.todayLiters, 6);
+    body += ",\"lifetime_liters\":";
+    body += String(status.lifetimeLiters, 6);
+    body += ",\"leak_alert\":";
+    body += status.leakAlert ? "true" : "false";
+    body += ",\"pressure_psi\":";
+    body += status.pressureSampled && status.pressureValid
+                ? String(status.pressurePsi, 2)
+                : "null";
+    body += ",\"pressure_status\":\"";
+    body += !status.pressureSampled
+                ? "initializing"
+                : status.pressureValid ? "normal" : "fault";
+    body += "\",\"pressure_error\":\"";
+    body += status.pressureSampled && !status.pressureValid
+                ? "Check sensor power, signal, and divider wiring."
+                : "An in-range voltage does not confirm a pressure sensor is connected.";
+    body += "\",\"uptime_seconds\":";
+    body += String(static_cast<unsigned long long>(status.uptimeSeconds));
+    body += ",\"boot_count\":";
+    body += String(static_cast<unsigned long long>(status.bootCount));
+    body += ",\"firmware_version\":\"" WATER_FIRMWARE_VERSION
+            "\",\"wifi_status\":\"";
+    body += wifiPublicStatusText(wifiStatus.load(std::memory_order_relaxed));
+    const FlowSensorStatus flowStatus = flowSensorStatus(
+        sensorReady.load(std::memory_order_relaxed),
+        flowPulseObserved.load(std::memory_order_relaxed));
+    body += "\",\"sensor_status\":\"";
+    body += flowStatus == FlowSensorStatus::Unavailable
+                ? "unavailable"
+                : flowStatus == FlowSensorStatus::NotDetected ? "not_detected"
+                                                               : "detected";
+    body += "\",\"sensor_error\":\"";
+    body += flowStatus == FlowSensorStatus::Unavailable
+                ? "Flow input could not be initialized; check GPIO10 wiring."
+                : flowStatus == FlowSensorStatus::NotDetected
+                      ? "No flow pulses detected yet; run water to verify the sensor."
+                      : "";
+    body += "\",\"sd_status\":\"";
+    body += mounted ? (degraded ? "degraded" : "mounted") : "unavailable";
+    body += "\",\"sd_message\":\"";
+    body += mounted
+                ? (degraded ? "Some samples may not have been logged."
+                            : "Measurement logging is active.")
+                : "";
+    body += "\",\"sd_error\":\"";
+    body += mounted
+                ? (degraded ? "Check card status and local serial logs." : "")
+                : "Check card seating, power, and FAT format.";
+    body += "\",\"ota_status\":\"";
+    body += otaStatusText(ota.status);
+    body += "\",\"ota_error\":\"";
+    body += otaErrorText(ota.error);
+    body += "\",\"last_updated\":\"";
+    body += status.lastUpdated;
+    body += "\"}";
+    return body;
+}
+
 void setupDashboardRoutes() {
     const char* requestHeaders[] = {"X-Storage-Token"};
     webServer.collectHeaders(requestHeaders, 1);
@@ -531,75 +604,7 @@ void setupDashboardRoutes() {
                        dashboardChartJs());
     });
     webServer.on("/api/status", HTTP_GET, [] {
-        const OtaStatusSnapshot ota = otaStatusSnapshot();
-        const bool mounted = sdMounted.load(std::memory_order_relaxed);
-        const bool degraded =
-            sdLoggingDegraded.load(std::memory_order_relaxed);
-        const RuntimeStatus status = currentRuntimeStatus();
-        String body = "{\"flow_rate_lpm\":";
-        body += String(status.flowRateLitersPerMinute, 6);
-        body += ",\"today_liters\":";
-        body += String(status.todayLiters, 6);
-        body += ",\"lifetime_liters\":";
-        body += String(status.lifetimeLiters, 6);
-        body += ",\"leak_alert\":";
-        body += status.leakAlert ? "true" : "false";
-        body += ",\"pressure_psi\":";
-        body += status.pressureSampled && status.pressureValid
-                    ? String(status.pressurePsi, 2)
-                    : "null";
-        body += ",\"pressure_status\":\"";
-        body += !status.pressureSampled
-                    ? "initializing"
-                    : status.pressureValid ? "normal" : "fault";
-        body += "\",\"pressure_error\":\"";
-        body += status.pressureSampled && !status.pressureValid
-                    ? "Check sensor power, signal, and divider wiring."
-                    : "";
-        body += ",\"uptime_seconds\":";
-        body += String(static_cast<unsigned long long>(status.uptimeSeconds));
-        body += ",\"boot_count\":";
-        body += String(static_cast<unsigned long long>(status.bootCount));
-        body += ",\"firmware_version\":\"" WATER_FIRMWARE_VERSION
-                "\",\"wifi_status\":\"";
-        body += wifiPublicStatusText(
-            wifiStatus.load(std::memory_order_relaxed));
-        const FlowSensorStatus flowStatus = flowSensorStatus(
-            sensorReady.load(std::memory_order_relaxed),
-            flowPulseObserved.load(std::memory_order_relaxed));
-        body += "\",\"sensor_status\":\"";
-        body += flowStatus == FlowSensorStatus::Unavailable
-                    ? "unavailable"
-                    : flowStatus == FlowSensorStatus::NotDetected
-                          ? "not_detected"
-                          : "detected";
-        body += "\",\"sensor_error\":\"";
-        body += flowStatus == FlowSensorStatus::Unavailable
-                    ? "Flow input could not be initialized; check GPIO10 wiring."
-                    : flowStatus == FlowSensorStatus::NotDetected
-                          ? "No flow pulses detected yet; run water to verify the sensor."
-                          : "";
-        body += "\",\"sd_status\":\"";
-        body += mounted ? (degraded ? "degraded" : "mounted")
-                        : "unavailable";
-        body += "\",\"sd_message\":\"";
-        body += mounted
-                    ? (degraded ? "Some samples may not have been logged."
-                                : "Measurement logging is active.")
-                    : "";
-        body += "\",\"sd_error\":\"";
-        body += mounted
-                    ? (degraded ? "Check card status and local serial logs."
-                                : "")
-                    : "Check card seating, power, and FAT format.";
-        body += "\",\"ota_status\":\"";
-        body += otaStatusText(ota.status);
-        body += "\",\"ota_error\":\"";
-        body += otaErrorText(ota.error);
-        body += "\",\"last_updated\":\"";
-        body += status.lastUpdated;
-        body += "\"}";
-        webServer.send(200, "application/json", body);
+        webServer.send(200, "application/json", dashboardStatusJson());
     });
     webServer.on("/api/history", HTTP_GET, [] {
         if (webServer.args() != 1 || webServer.argName(0) != "range" ||
@@ -750,18 +755,83 @@ void setupDashboardRoutes() {
     });
 }
 
+bool startDashboardAccessPoint() {
+    String macSuffix = WiFi.softAPmacAddress();
+    macSuffix.replace(":", "");
+    macSuffix = macSuffix.substring(macSuffix.length() - 6);
+    String apSsid = "WaterMonitor-";
+    apSsid += macSuffix;
+    char apPassword[17];
+    std::snprintf(apPassword, sizeof(apPassword), "%08lX%08lX",
+                  static_cast<unsigned long>(esp_random()),
+                  static_cast<unsigned long>(esp_random()));
+    const IPAddress apIp(192, 168, 4, 1);
+    if (!WiFi.softAPConfig(apIp, apIp, IPAddress(255, 255, 255, 0))) {
+        return false;
+    }
+    if (!WiFi.softAP(apSsid.c_str(), apPassword, 6, false, 4)) {
+        return false;
+    }
+
+    Serial.print("Dashboard hotspot: ");
+    Serial.println(WiFi.softAPSSID());
+    Serial.print("Dashboard hotspot password: ");
+    Serial.println(apPassword);
+    Serial.print("Dashboard hotspot URL: http://");
+    Serial.print(WiFi.softAPIP());
+    Serial.println("/");
+    Serial.printf("Wi-Fi mode: %u\n", static_cast<unsigned>(WiFi.getMode()));
+    return true;
+}
+
 void networkTask(void*) {
+    WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
+        if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+            Serial.printf("Wi-Fi station disconnected, reason=%u\n",
+                          info.wifi_sta_disconnected.reason);
+        } else if (event == ARDUINO_EVENT_WIFI_AP_START) {
+            Serial.println("Dashboard hotspot radio started");
+        } else if (event == ARDUINO_EVENT_WIFI_AP_STACONNECTED) {
+            Serial.println("Dashboard hotspot client connected");
+        }
+    });
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(false);
     setupDashboardRoutes();
     webServer.begin();
     networkTaskReady.store(true, std::memory_order_release);
+    const int scannedNetworks = WiFi.scanNetworks();
+    bool primaryNetworkVisible = false;
+    for (int index = 0; index < scannedNetworks; ++index) {
+        primaryNetworkVisible =
+            primaryNetworkVisible || WiFi.SSID(index) == WATER_WIFI_SSID;
+    }
+    Serial.printf("Wi-Fi scan: %d networks, configured primary %s\n",
+                  scannedNetworks,
+                  primaryNetworkVisible ? "visible" : "not visible");
+    WiFi.scanDelete();
     WifiFailover failover;
+    const std::uint32_t stationStartedAt = millis();
+    bool accessPointFallbackAttempted = false;
+    bool accessPointFallback = false;
     bool timeSyncStarted = false;
     for (;;) {
         const bool connected = WiFi.status() == WL_CONNECTED;
         const std::uint32_t now = millis();
-        const auto attempt = failover.poll(now, connected);
+        if (!connected && !accessPointFallbackAttempted &&
+            now - stationStartedAt >= 20000U) {
+            accessPointFallbackAttempted = true;
+            if (WiFi.mode(WIFI_AP)) {
+                accessPointFallback = startDashboardAccessPoint();
+            }
+            if (!accessPointFallback) {
+                Serial.println("Dashboard hotspot could not be started");
+            }
+        }
+
+        const auto attempt = accessPointFallback
+                                 ? std::optional<WifiNetwork>{}
+                                 : failover.poll(now, connected);
         wifiStatus.store(failover.status(connected),
                          std::memory_order_relaxed);
         if (attempt.has_value()) {

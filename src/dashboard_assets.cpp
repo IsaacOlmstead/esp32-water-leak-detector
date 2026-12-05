@@ -25,7 +25,7 @@ footer{margin-top:16px;color:var(--muted);font-size:.9rem}
 </style>
 </head>
 <body><main>
-<header><h1>Barn water monitor</h1><small>Live dashboard · refreshes every 15 seconds</small></header>
+<header><h1>Barn water monitor</h1><small>Live device status · refreshes every 15 seconds</small></header>
 <div id="banner" class="banner">Connecting to monitor…</div>
 <div class="hero">
  <article class="card"><div class="muted">CURRENT FLOW</div><div id="flow" class="value">--</div><div class="muted">liters per minute</div><small id="flowSensorState" role="status"></small></article>
@@ -40,7 +40,7 @@ footer{margin-top:16px;color:var(--muted);font-size:.9rem}
  <article class="card"><div class="muted">OTA UPDATE</div><div id="ota" class="value">--</div><small id="otaError" role="status"></small></article>
  <article class="card"><div class="muted">UPTIME / BOOT</div><div id="uptime" class="value">--</div></article>
 </div>
-<section><h2>Flow history <select id="range" aria-label="History range"><option value="24h">Last 24 hours</option><option value="14d">Last 14 days</option></select></h2><canvas id="flowChart" aria-label="Water flow history"></canvas></section>
+<section><h2>Flow history <select id="range" aria-label="History range"><option value="24h">Last 24 hours</option><option value="14d">Last 14 days</option></select></h2><small id="historyError" role="status"></small><canvas id="flowChart" aria-label="Water flow history"></canvas></section>
 <section><h2>Daily totals · 14 days</h2><div id="days" class="days"></div></section>
 <footer>Firmware <span id="firmware">--</span></footer>
 </main>
@@ -50,7 +50,10 @@ const number=(n,d=1)=>Number(n||0).toLocaleString(undefined,{maximumFractionDigi
 async function getData(apiPath,previewPath){let r=await fetch(apiPath);if(r.status===404)r=await fetch(previewPath);if(!r.ok)throw Error('dashboard request failed');return r.json()}
 async function refresh(){try{
  const range=document.querySelector('#range').value;
- const [s,h]=await Promise.all([getData('/api/status','/status.json'),getData('/api/history?range='+range,range==='24h'?'/history-24h.json':'/history.json')]);
+ const s=await getData('/api/status','/status.json');
+ let h=null;
+ try{h=await getData('/api/history?range='+range,range==='24h'?'/history-24h.json':'/history.json');document.querySelector('#historyError').textContent=''}
+ catch(_){document.querySelector('#historyError').textContent='Flow history unavailable — check SD card or reconnect the monitor'}
  document.querySelector('#flow').textContent=number(s.flow_rate_lpm,2);
  document.querySelector('#flowSensorState').textContent=s.sensor_error||(s.sensor_status==='not_detected'?'No pulses yet — sensor presence unconfirmed':s.sensor_status==='detected'?'Flow pulses detected since startup':'');
  document.querySelector('#pressure').textContent=s.pressure_status==='fault'?'FAULT':s.pressure_psi===null?'--':number(s.pressure_psi,1);
@@ -67,8 +70,8 @@ async function refresh(){try{
  document.querySelector('#firmware').textContent=s.firmware_version;
  const b=document.querySelector('#banner'); b.className='banner'+(s.sensor_status==='unavailable'||s.sensor_status==='not_detected'||s.pressure_status==='fault'?' alert':s.leak_alert?' alert':s.flow_rate_lpm>0?' flowing':'');
  b.textContent=s.sensor_status==='unavailable'?'FLOW INPUT UNAVAILABLE — check sensor wiring':s.sensor_status==='not_detected'?'NO FLOW PULSES DETECTED — run water to verify the flow sensor':s.pressure_status==='fault'?'PRESSURE SENSOR FAULT — check sensor and divider wiring':s.leak_alert?'LEAK ALERT — sustained flow detected':s.flow_rate_lpm>0?'FLOWING — water use detected':'NORMAL — no flow detected';
- WaterChart.draw(document.querySelector('#flowChart'),h.points||[]);
- document.querySelector('#days').innerHTML=(h.daily_totals||[]).map(d=>'<div class="day">'+d.date+'<b>'+number(d.volume_l)+ ' L</b></div>').join('');
+ WaterChart.draw(document.querySelector('#flowChart'),h?(h.points||[]):[]);
+ document.querySelector('#days').innerHTML=h?(h.daily_totals||[]).map(d=>'<div class="day">'+d.date+'<b>'+number(d.volume_l)+ ' L</b></div>').join(''):'';
  }catch(_){document.querySelector('#banner').textContent='Monitor unavailable — retrying';}}
 document.querySelector('#range').addEventListener('change',refresh);refresh();setInterval(refresh,15000);
 </script></body></html>)HTML";

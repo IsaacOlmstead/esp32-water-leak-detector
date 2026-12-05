@@ -242,6 +242,27 @@ primary profile and then its backup, with retry/backoff logic. The dashboard
 and serial startup status report connection/profile state without exposing
 the configured SSIDs or passwords.
 
+If the firmware cannot join the configured Wi-Fi within 20 seconds, it starts
+a password-protected `WaterMonitor-xxxxxx` hotspot for direct dashboard
+access. Its random password is printed to the serial console at 115200 baud.
+Connect a phone or computer to that hotspot and open the URL printed on serial
+(normally `http://192.168.4.1/`); the hotspot does not provide internet access.
+SD storage and sensor hardware are not required to view the dashboard.
+
+If the hotspot is not visible, the dashboard can be served over USB instead.
+With the ESP32 connected to COM3, run this from PowerShell:
+
+```powershell
+& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" `
+  scripts\serial_dashboard_bridge.py --port COM3
+```
+
+Then open `http://127.0.0.1:8000/`. The bridge binds only to this computer and
+reads live status frames from the ESP32 over USB. Keep the board connected; the
+page reports current readings, while history remains unavailable without an SD
+card. With no flow or pressure sensors attached, live readings will reflect
+that missing hardware rather than simulated water use.
+
 ## Leak detection
 
 The compiled defaults in `MonitorSettings` in `include/config.h` are:
