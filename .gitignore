@@ -7,9 +7,7 @@
 # VS Code settings
 .vscode/*
 !.vscode/extensions.json
-!.vscode/launch.json
 !.vscode/tasks.json
-!.vscode/c_cpp_properties.json
 
 # Arduino IDE
 *.ino.cpp
