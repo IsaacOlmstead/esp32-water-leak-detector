@@ -6,28 +6,48 @@ flow that stays above a chosen level. The device is built for an ESP32-C3
 SuperMini and serves its dashboard on the local network; it is not a cloud
 service or a certified safety alarm.
 
-**Project status: hardware is unverified.** Software builds and host tests do
-not prove wiring, sensor readings, SD-card operation, Wi-Fi behavior, or OTA
-recovery. Nothing is release-ready until the actual board and peripherals pass
-the [hardware test checklist](docs/HARDWARE_TEST_CHECKLIST.md).
+**Project status: partial hardware bring-up; full hardware verification is
+incomplete.** The ESP32-C3 firmware has been built and uploaded. Recent
+testing observed a connection to the configured Wi-Fi network, primary/backup
+Wi-Fi failover (switching can take time), and access to the dashboard over the
+network. These observations do not verify every feature or peripheral. The SD
+module, flowmeter, and pressure sensor were not connected during recent
+testing. A recent OTA attempt failed while resolving GitHub's DNS name, before
+a manifest could be retrieved; no on-device signature verification,
+installation, boot confirmation, or rollback has been demonstrated.
+
+**Hardware safety hold:** An ESP32-C3 became excessively hot when inserted
+into the breadboard. The cause has not been established. Do not power the board
+in that breadboard configuration until the electrical problem is diagnosed and
+resolved. This observation does not establish that either the board or the
+breadboard is defective.
+
+See the [hardware test checklist](docs/HARDWARE_TEST_CHECKLIST.md) for the
+checks still needed. Host tests and limited bring-up observations are not full
+hardware verification.
 
 ## Features
 
-- Flow pulse counting, volume totals, and daily CSV logging to SD:
-  **implemented, not yet hardware-verified**.
+- Flow pulse counting, volume totals, leak alerts, and daily CSV logging:
+  implemented in firmware; the flowmeter and SD module were not connected
+  during recent testing, so these functions remain hardware-unverified.
 - Pressure sampling and conversion for a 150 PSI, 0.5–4.5 V sensor:
-  **implemented, not yet hardware-verified**.
-- Leak alerts using configurable flow, duration, and gap settings:
-  **implemented, not yet hardware-verified**.
+  implemented in firmware; the pressure sensor was not connected during
+  recent testing, so readings remain hardware-unverified.
 - Local dashboard, public status/aggregate history, and token-protected daily
-  CSV access: **implemented, not yet hardware-verified**.
-- Wi-Fi primary/backup retry logic, NTP time sync, and mDNS:
-  **implemented, not yet hardware-verified**.
+  CSV access: implemented; the dashboard was accessed over the network, but
+  individual routes and protected SD operations have not all been verified on
+  hardware.
+- Wi-Fi primary/backup retry logic: connection and failover have been
+  observed; switching can take time. NTP and mDNS behavior are not fully
+  verified.
 - Signed-release OTA checking, image verification, dual-slot installation,
-  and startup rollback validation: **implemented, not yet hardware-verified**.
-- Host simulator and native tests for the monitoring, storage, dashboard, and
-  update logic: **implemented, not yet hardware-verified**. Native tests do not
-  exercise physical hardware or prove real OTA/rollback behavior.
+  and startup validation are implemented in firmware. The recent hardware
+  attempt stopped at GitHub DNS resolution; successful OTA and recovery remain
+  unverified.
+- The host simulator and CMake test suite exercise monitoring, simulated
+  storage, dashboard, and update logic. They do not prove physical hardware or
+  real OTA/rollback behavior.
 
 ## Hardware
 
@@ -155,9 +175,10 @@ table, and alignment gap. Each OTA image must fit in one `0x1F0000` slot.
    release public key before publishing. Never rotate only one side of this
    keypair; existing devices trust the public key compiled into their firmware.
 
-## Build, test, and first USB flash
+## Build, test, and USB upload
 
-Build and test the host version with CMake and a C++17 compiler:
+The development environment is Linux Mint with VS Code and PlatformIO. Build
+and test the host version with CMake and a C++17 compiler:
 
 ```sh
 cmake -S . -B build
@@ -165,23 +186,33 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Build the ESP32-C3 firmware without uploading it:
+The latest recorded CMake test run passed all 22 tests. These are host tests,
+not hardware tests. `pio test -e native` currently fails to link with
+unresolved project symbols, so no PlatformIO native test cases run.
+
+Build the ESP32-C3 firmware:
 
 ```sh
 pio run -e esp32-c3-supermini
 ```
 
-Only after reviewing the wiring and completing the relevant pre-power checks
-in the hardware checklist, connect the board by USB and perform the first
-flash:
+The firmware has already been uploaded during bring-up. Do not power the board
+while it is inserted in the breadboard configuration described in the safety
+hold above. Only after that electrical problem has been resolved and the
+pre-power checks in the hardware checklist are complete, connect the board by
+USB to upload firmware:
 
 ```sh
 pio run -e esp32-c3-supermini -t upload
-pio device monitor -e esp32-c3-supermini
 ```
 
-The upload command writes firmware to the board. It has not been run as part
-of this documentation update.
+On Linux, list serial devices and open the monitor at the configured 115200
+baud. Replace `/dev/ttyACM1` with the ESP32 device shown on your system:
+
+```sh
+pio device list
+pio device monitor -e esp32-c3-supermini -p /dev/ttyACM1
+```
 
 ### Host simulator
 
@@ -198,12 +229,13 @@ flowmeter calibration. The simulator accepts settings such as
 `--constant-flow-lpm`, `--duration-seconds`, `--sample-seconds`,
 `--timezone-offset-minutes`, `--minimum-pulse-width-us`,
 `--leak-min-flow-lpm`, `--leak-continuous-hours`, and
-`--leak-max-gap-minutes`. Use `./build/water_monitor --help` for its options.
+`--leak-max-gap-minutes`.
 It writes daily CSV files and preview assets (`status.json`, 24-hour and
 14-day history JSON, `index.html`, and `chart.js`) in the output directory.
 The settings file is `water_settings.txt` in that directory unless
 `--settings-file` is supplied. This is simulated data; it does not exercise
-the SD card or sensors.
+the SD card or sensors. The supported options are shown in the simulator
+examples above; the current `--help` argument is not functional.
 
 ## Dashboard and API
 
@@ -236,10 +268,18 @@ The dashboard and aggregate history are public and read-only. There is no
 settings editor or firmware-update action in the dashboard/API; the page only
 shows OTA status. Invalid route parameters and unsupported routes are rejected.
 
+All device HTTP routes use the same `ReliableWebServer` socket writer. It
+accounts for partial writes, waits and retries on temporary no-progress writes
+within a bounded interval, and logs attempted versus successfully written
+bytes when a response is incomplete. The dashboard page has been accessed over
+the network; this does not verify every route, large response, or disconnect
+condition.
+
 The board uses its built-in 2.4 GHz Wi-Fi. The firmware tries the configured
-primary profile and then its backup, with retry/backoff logic. The dashboard
-and serial startup status report connection/profile state without exposing
-the configured SSIDs or passwords.
+primary profile and then its backup, with retry/backoff logic. Primary/backup
+failover has been observed, though switching can take time. The dashboard and
+serial startup status report connection/profile state without exposing the
+configured SSIDs or passwords.
 
 If the firmware cannot join both configured Wi-Fi profiles after bounded
 retry/backoff, it starts
@@ -250,18 +290,32 @@ Connect a phone or computer to that hotspot and open the URL printed on serial
 SD storage and sensor hardware are not required to view the dashboard.
 
 If the hotspot is not visible, the dashboard can be served over USB instead.
-With the ESP32 connected to COM3, run this from PowerShell:
+On Linux Mint, first use `pio device list` to identify the serial port. Close
+the serial monitor before starting the bridge, since it also opens the serial
+device. From the repository root, run:
+
+```sh
+pio device list
+~/.platformio/penv/bin/python scripts/serial_dashboard_bridge.py \
+  --port /dev/ttyACM1
+```
+
+Replace `/dev/ttyACM1` with the device shown on your system. Then open
+`http://127.0.0.1:8000/`. The bridge binds only to this computer and reads live
+status frames from the ESP32 over USB. Keep the board connected; history is
+unavailable over the bridge without an SD card. The PlatformIO Python
+environment must have `pyserial` installed.
+
+**Windows (PowerShell only):** With the ESP32 connected to COM3, run:
 
 ```powershell
 & "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" `
   scripts\serial_dashboard_bridge.py --port COM3
 ```
 
-Then open `http://127.0.0.1:8000/`. The bridge binds only to this computer and
-reads live status frames from the ESP32 over USB. Keep the board connected; the
-page reports current readings, while history remains unavailable without an SD
-card. With no flow or pressure sensors attached, live readings will reflect
-that missing hardware rather than simulated water use.
+Then open `http://127.0.0.1:8000/`. The page reports live device readings, not
+simulated water use. With no flow or pressure sensors attached, their live
+readings reflect the missing hardware.
 
 ## Leak detection
 
@@ -289,12 +343,15 @@ continues but some samples may not be logged.
 
 ## Signed OTA releases
 
-The ESP32 updater checks the configured release manifest over HTTPS, verifies
-its ECDSA/SHA-256 signature, board and version, then checks the image size and
-SHA-256 while writing to the inactive OTA slot. It starts after essential
-network and monitoring tasks have started and a monitoring sample cycle has
-completed. A pending image is confirmed only after startup validation. The
-dashboard reports update status but cannot start an update. The host update
+The ESP32 updater is implemented to fetch the configured release manifest over
+HTTPS, verify its ECDSA/SHA-256 signature, board and version, and check the
+image size and SHA-256 while writing to the inactive OTA slot. It starts after
+essential network and monitoring tasks have started and a monitoring sample
+cycle has completed. A pending image is confirmed only after startup
+validation. The dashboard reports update status but cannot start an update.
+The recent hardware attempt failed at GitHub DNS lookup before manifest
+retrieval. Therefore, no hardware signature verification, image installation,
+boot confirmation, or rollback has been demonstrated. The host update
 simulator uses test data and a fake signature verifier; it does not perform a
 real update.
 
@@ -359,18 +416,24 @@ hardware.** Do not rely on OTA as the only recovery path.
   detail and CSV import/export; it is transmitted without encryption.
 - Public status and aggregate history require no token.
 - There is no settings editor page or public settings API.
-- The SD writer has a 12-sample queue (about two minutes at the default
-  sampling interval). If it fills during a storage problem, samples can be
-  dropped while water monitoring continues; storage recovery needs hardware
-  testing.
+- The ESP32 SD adapter mounts the card over SPI without formatting it, appends
+  daily CSV rows, flushes writes, and verifies appended data by reading it back.
+  It validates an existing log's header and separates a new append from an
+  unterminated final record; this does not restore the partial record. The SD
+  module was not connected during recent testing, so logging, this handling,
+  and CSV import/export have not been hardware-verified. The writer has a
+  12-sample queue (about two minutes at the default sampling interval). If it
+  fills during a storage problem, samples can be dropped while water monitoring
+  continues.
 - Monitor state is saved periodically, not after every measurement, so a
   power loss can lose recent state.
 - An unconnected pressure ADC pin can float and appear to have a plausible
   voltage. The firmware has no reliable sensor-presence detection; an
   in-range reading does not prove that a pressure sensor is attached.
 - Flowmeter output voltage/polarity, pulse calibration and filter width,
-  pressure divider/calibration, SD module compatibility, Wi-Fi/mDNS, and
-  physical pin behavior need hardware measurements.
+  pressure divider/calibration, SD module compatibility, mDNS, and physical
+  pin behavior need hardware measurements. Wi-Fi connection and failover have
+  been observed but are not full Wi-Fi verification.
 - Native tests do not verify ESP32 GPIO, ADC, NVS, SD, TLS, cryptographic
   verification, actual OTA installation, or boot rollback.
 - Never commit `include/secrets.h`, `include/ota_trust.h`, the storage token,
