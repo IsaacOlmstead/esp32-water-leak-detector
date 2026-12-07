@@ -22,6 +22,7 @@ public:
     std::optional<WifiNetwork> poll(std::uint32_t nowMillis,
                                     bool connected);
     void failAttempt(std::uint32_t nowMillis);
+    bool initialProfilesExhausted() const;
     WifiPublicStatus status(bool connected) const;
 
     static constexpr std::uint8_t kAttemptsPerNetwork = 3;
@@ -38,6 +39,7 @@ private:
     bool wasConnected_ = false;
     std::uint32_t attemptStartedAt_ = 0;
     std::uint32_t nextAttemptAt_ = 0;
+    bool initialProfilesExhausted_ = false;
 };
 
 const char* wifiPublicStatusText(WifiPublicStatus status);

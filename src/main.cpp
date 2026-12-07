@@ -15,6 +15,8 @@
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_system.h>
+#include <errno.h>
+#include <lwip/sockets.h>
 #include <time.h>
 
 #include "config.h"
@@ -88,7 +90,84 @@ struct MonitorContext {
     PersistedState initialState;
 };
 
-WebServer webServer(80);
+class ReliableWebServer : public WebServer {
+public:
+    explicit ReliableWebServer(int port) : WebServer(port) {}
+
+protected:
+    size_t _currentClientWrite(const char* bytes, size_t length) override {
+        size_t bytesSent = 0;
+        int socketError = 0;
+        const int socketFd = _currentClient.fd();
+        const std::uint32_t startedAt = millis();
+        int noProgressRetries = 0;
+        constexpr std::uint32_t kWriteTimeoutMs = HTTP_MAX_SEND_WAIT;
+        constexpr std::uint32_t kPollIntervalMs = 1000;
+        constexpr int kMaxNoProgressRetries = 10;
+
+        if (socketFd < 0) {
+            socketError = EBADF;
+        }
+
+        while (socketFd >= 0 && bytesSent < length) {
+            const std::uint32_t elapsed = millis() - startedAt;
+            if (elapsed >= kWriteTimeoutMs) {
+                socketError = ETIMEDOUT;
+                break;
+            }
+
+            const ssize_t written =
+                ::send(socketFd, bytes + bytesSent, length - bytesSent,
+                       MSG_DONTWAIT);
+            if (written > 0) {
+                bytesSent += static_cast<size_t>(written);
+                noProgressRetries = 0;
+                continue;
+            }
+
+            const int sendError = written < 0 ? errno : 0;
+            if (written < 0 && sendError != EAGAIN &&
+                sendError != EWOULDBLOCK && sendError != EINTR) {
+                socketError = sendError;
+                break;
+            }
+
+            if (noProgressRetries >= kMaxNoProgressRetries) {
+                socketError = sendError == 0 ? ETIMEDOUT : sendError;
+                break;
+            }
+
+            const std::uint32_t remainingMs = kWriteTimeoutMs - elapsed;
+            const std::uint32_t pollMs =
+                remainingMs < kPollIntervalMs ? remainingMs
+                                              : kPollIntervalMs;
+            fd_set writeSet;
+            FD_ZERO(&writeSet);
+            FD_SET(socketFd, &writeSet);
+            struct timeval timeout {};
+            timeout.tv_sec = pollMs / 1000;
+            timeout.tv_usec = (pollMs % 1000) * 1000;
+            const int ready =
+                select(socketFd + 1, nullptr, &writeSet, nullptr, &timeout);
+            ++noProgressRetries;
+            if (ready < 0 && errno != EINTR) {
+                socketError = errno;
+                break;
+            }
+        }
+
+        if (bytesSent != length) {
+            Serial.printf(
+                "HTTP response write incomplete: attempted=%llu written=%llu fd=%d errno=%d\n",
+                static_cast<unsigned long long>(length),
+                static_cast<unsigned long long>(bytesSent), socketFd,
+                socketError);
+        }
+        return bytesSent;
+    }
+};
+
+ReliableWebServer webServer(80);
 bool mdnsStarted = false;
 std::atomic<bool> sdMounted{false};
 std::atomic<bool> sdLoggingDegraded{false};
@@ -358,6 +437,7 @@ void monitorTask(void*) {
 void storageTask(void*) {
     Storage& storage = esp32Storage();
     bool mounted = false;
+    bool firstVerifiedWriteReported = false;
     std::uint32_t nextMountAttempt = millis();
     for (;;) {
         const std::uint32_t now = millis();
@@ -403,6 +483,14 @@ void storageTask(void*) {
             nextMountAttempt = millis() + 30000U;
         } else {
             sdMounted.store(true, std::memory_order_relaxed);
+            if (!firstVerifiedWriteReported) {
+                firstVerifiedWriteReported = true;
+                Serial.printf(
+                    "SD write and read-back verified: water_%s.csv\n",
+                    measurement.clockAvailable && !measurement.localDate.empty()
+                        ? measurement.localDate.c_str()
+                        : "uptime");
+            }
         }
     }
 }
@@ -801,17 +889,29 @@ void networkTask(void*) {
     webServer.begin();
     networkTaskReady.store(true, std::memory_order_release);
     const int scannedNetworks = WiFi.scanNetworks();
-    bool primaryNetworkVisible = false;
-    for (int index = 0; index < scannedNetworks; ++index) {
-        primaryNetworkVisible =
-            primaryNetworkVisible || WiFi.SSID(index) == WATER_WIFI_SSID;
-    }
-    Serial.printf("Wi-Fi scan: %d networks, configured primary %s\n",
-                  scannedNetworks,
-                  primaryNetworkVisible ? "visible" : "not visible");
-    WiFi.scanDelete();
+bool primaryNetworkVisible = false;
+
+Serial.printf("Wi-Fi scan found %d networks:\n", scannedNetworks);
+
+for (int index = 0; index < scannedNetworks; ++index) {
+    const String scannedSsid = WiFi.SSID(index);
+
+    Serial.printf(
+        "  SSID='%s' | RSSI=%d dBm | Channel=%d | Security=%d\n",
+        scannedSsid.c_str(),
+        WiFi.RSSI(index),
+        WiFi.channel(index),
+        static_cast<int>(WiFi.encryptionType(index)));
+
+    primaryNetworkVisible =
+        primaryNetworkVisible || scannedSsid == WATER_WIFI_SSID;
+}
+
+Serial.printf("Configured primary %s\n",
+              primaryNetworkVisible ? "visible" : "not visible");
+
+WiFi.scanDelete();
     WifiFailover failover;
-    const std::uint32_t stationStartedAt = millis();
     bool accessPointFallbackAttempted = false;
     bool accessPointFallback = false;
     bool timeSyncStarted = false;
@@ -819,7 +919,7 @@ void networkTask(void*) {
         const bool connected = WiFi.status() == WL_CONNECTED;
         const std::uint32_t now = millis();
         if (!connected && !accessPointFallbackAttempted &&
-            now - stationStartedAt >= 20000U) {
+            failover.initialProfilesExhausted()) {
             accessPointFallbackAttempted = true;
             if (WiFi.mode(WIFI_AP)) {
                 accessPointFallback = startDashboardAccessPoint();

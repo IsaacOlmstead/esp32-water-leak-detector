@@ -242,7 +242,8 @@ primary profile and then its backup, with retry/backoff logic. The dashboard
 and serial startup status report connection/profile state without exposing
 the configured SSIDs or passwords.
 
-If the firmware cannot join the configured Wi-Fi within 20 seconds, it starts
+If the firmware cannot join both configured Wi-Fi profiles after bounded
+retry/backoff, it starts
 a password-protected `WaterMonitor-xxxxxx` hotspot for direct dashboard
 access. Its random password is printed to the serial console at 115200 baud.
 Connect a phone or computer to that hotspot and open the URL printed on serial

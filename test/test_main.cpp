@@ -1153,6 +1153,28 @@ void testWifiFallbackAndBackoff() {
             "disconnect begins a bounded retry delay");
     require(failover.poll(102001, false) == WifiNetwork::Backup,
             "reconnect attempts remain on the previously active network");
+
+    WifiFailover exhausted;
+    require(exhausted.poll(0, false) == WifiNetwork::Primary,
+            "exhaustion test starts with primary");
+    exhausted.failAttempt(0);
+    require(exhausted.poll(2000, false) == WifiNetwork::Primary,
+            "exhaustion test reaches primary retry two");
+    exhausted.failAttempt(2000);
+    require(exhausted.poll(7000, false) == WifiNetwork::Primary,
+            "exhaustion test reaches primary retry three");
+    exhausted.failAttempt(7000);
+    require(exhausted.poll(22000, false) == WifiNetwork::Backup,
+            "exhaustion test reaches backup");
+    exhausted.failAttempt(22000);
+    require(exhausted.poll(24000, false) == WifiNetwork::Backup,
+            "exhaustion test reaches backup retry two");
+    exhausted.failAttempt(24000);
+    require(exhausted.poll(29000, false) == WifiNetwork::Backup,
+            "exhaustion test reaches backup retry three");
+    exhausted.failAttempt(29000);
+    require(exhausted.initialProfilesExhausted(),
+            "emergency network fallback waits until both profiles are exhausted");
 }
 
 void testPressureConversionAndRange() {
