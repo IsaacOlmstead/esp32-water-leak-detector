@@ -17,6 +17,7 @@ std::optional<WifiNetwork> WifiFailover::poll(std::uint32_t nowMillis,
         attemptsOnTarget_ = 0;
         backoffIndex_ = 0;
         wasConnected_ = true;
+        initialProfilesExhausted_ = false;
         return std::nullopt;
     }
 
@@ -55,6 +56,9 @@ void WifiFailover::failAttempt(std::uint32_t nowMillis) {
 
     std::uint32_t backoff = 0;
     if (attemptsOnTarget_ >= kAttemptsPerNetwork) {
+        if (target_ == WifiNetwork::Backup) {
+            initialProfilesExhausted_ = true;
+        }
         target_ = otherNetwork(target_);
         attemptsOnTarget_ = 0;
         backoff = kBackoffMillis.back();
@@ -70,6 +74,10 @@ void WifiFailover::failAttempt(std::uint32_t nowMillis) {
         }
     }
     nextAttemptAt_ = nowMillis + backoff;
+}
+
+bool WifiFailover::initialProfilesExhausted() const {
+    return initialProfilesExhausted_;
 }
 
 WifiPublicStatus WifiFailover::status(bool connected) const {
