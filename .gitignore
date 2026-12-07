@@ -3,6 +3,9 @@
 .pio/
 /build/
 /sim-data/
+/release-assets/
+__pycache__/
+*.py[cod]
 
 # VS Code settings
 .vscode/*

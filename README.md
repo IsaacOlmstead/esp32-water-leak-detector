@@ -132,29 +132,28 @@ table, and alignment gap. Each OTA image must fit in one `0x1F0000` slot.
    reduces casual access on a trusted local network; it is not a substitute
    for encrypted transport.
 
-3. For OTA, create an ECDSA P-256 signing keypair in a private directory
-   outside the repository. Keep the private key offline and do not commit it:
+3. OTA releases use the project's existing ECDSA P-256 keypair. Keep the
+   matching private key at
+   `~/.config/water-monitor-keys/ota-signing-private.pem`, outside the
+   repository, and do not commit or replace it casually. A replacement key
+   requires updating the trusted public key and firmware on devices before
+   using it to sign releases:
 
    ```sh
-   mkdir -p "$HOME/.config/water-monitor/ota"
-   chmod 700 "$HOME/.config/water-monitor/ota"
-   openssl ecparam -name prime256v1 -genkey -noout \
-     -out "$HOME/.config/water-monitor/ota/ota-signing-private.pem"
-   openssl pkey \
-     -in "$HOME/.config/water-monitor/ota/ota-signing-private.pem" \
-     -pubout -out "$HOME/.config/water-monitor/ota/ota-signing-public.pem"
+   mkdir -p "$HOME/.config/water-monitor-keys"
+   chmod 700 "$HOME/.config/water-monitor-keys"
    cp include/ota_trust.example.h include/ota_trust.h
    ```
 
-   Put the public key in `WATER_OTA_PUBLIC_KEY_PEM` in the ignored local
-   `include/ota_trust.h`. Check that its manifest URL and HTTPS root CA match
-   the release host. Set `WATER_FIRMWARE_VERSION` for each firmware release.
-   The private key stays outside the repository.
+   The tracked `include/ota_trust.example.h` contains the release public key
+   and configured manifest URL. Copy it to the ignored `include/ota_trust.h`
+   only when you need a local override, and keep the public key, manifest URL,
+   and HTTPS root CA consistent with the release host. The private key stays
+   outside the repository.
 
-   OTA is disabled in a clean clone: the local `ota_trust.h` is absent and the
-   tracked example has no signing public key. The updater also requires a
-   non-empty public key and HTTPS root CA. Creating the header alone does not
-   enable updates.
+   The workflow checks that the signing private key matches the tracked
+   release public key before publishing. Never rotate only one side of this
+   keypair; existing devices trust the public key compiled into their firmware.
 
 ## Build, test, and first USB flash
 
@@ -288,7 +287,7 @@ the SD card; before network time is available, the firmware uses an uptime
 log name. If the SD card is unavailable or logging falls behind, monitoring
 continues but some samples may not be logged.
 
-## Signed OTA and release steps
+## Signed OTA releases
 
 The ESP32 updater checks the configured release manifest over HTTPS, verifies
 its ECDSA/SHA-256 signature, board and version, then checks the image size and
@@ -299,26 +298,52 @@ dashboard reports update status but cannot start an update. The host update
 simulator uses test data and a fake signature verifier; it does not perform a
 real update.
 
-To prepare a release:
+The `Signed firmware release` GitHub Actions workflow runs when a `vMAJOR.MINOR.PATCH`
+tag is pushed. It checks out that tag, builds with the version taken from the
+tag, generates the exact manifest format expected by the firmware, signs it
+with ECDSA/SHA-256, checks the signature and trusted public key, and publishes
+these two release assets:
 
-1. Configure the local trust header and bump `WATER_FIRMWARE_VERSION`.
-2. Build the `esp32-c3-supermini` firmware and record its exact byte size and
-   lowercase SHA-256 digest.
-3. Create a manifest payload with `version`, `board_name`,
-   `firmware_filename`, `size`, and `sha256` fields. Use board name
-   `esp32-c3-supermini`; sign the exact payload without a trailing newline.
-4. Sign it using the offline private key, for example:
+```text
+esp32-c3-supermini.bin
+esp32-c3-supermini.manifest
+```
 
-   ```sh
-   openssl dgst -sha256 -sign \
-     "$HOME/.config/water-monitor/ota/ota-signing-private.pem" \
-     -out signature.der payload
-   ```
+Add the private key as the repository Actions secret (the command reads it
+from the file without displaying its contents):
 
-5. Add the DER signature's lowercase hexadecimal value as the manifest's
-   `signature` field. Publish the firmware and the manifest named
-   `esp32-c3-supermini.manifest` as assets in the same GitHub release. The
-   configured manifest URL must point to that release asset.
+```sh
+gh secret set OTA_SIGNING_PRIVATE_KEY \
+  --repo IsaacOlmstead/esp32-water-leak-detector \
+  < "$HOME/.config/water-monitor-keys/ota-signing-private.pem"
+```
+
+Push a version tag to publish a release. The current PlatformIO default is
+`1.1.0`; tags override the compiled firmware version automatically:
+
+```sh
+git tag -a v1.1.0 -m "Release v1.1.0"
+git push origin v1.1.0
+```
+
+Verify that both expected assets were published:
+
+```sh
+gh release view v1.1.0 \
+  --repo IsaacOlmstead/esp32-water-leak-detector \
+  --json assets --jq '.assets[].name'
+```
+
+For a local signed build, set the same version as its tag before building.
+The helper defaults to the private key path above and writes ignored files
+under `release-assets/`:
+
+```sh
+WATER_FIRMWARE_VERSION=1.1.0 pio run -e esp32-c3-supermini
+python3 scripts/release.py package \
+  --tag v1.1.0 \
+  --firmware .pio/build/esp32-c3-supermini/firmware.bin
+```
 
 The updater accepts only a newer version and requires the downloaded image
 length to match the signed manifest exactly. A connected device checks

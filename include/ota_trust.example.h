@@ -3,7 +3,11 @@
 #define WATER_OTA_MANIFEST_URL \
     "https://github.com/IsaacOlmstead/esp32-water-leak-detector/releases/latest/download/esp32-c3-supermini.manifest"
 
-#define WATER_OTA_PUBLIC_KEY_PEM ""
+#define WATER_OTA_PUBLIC_KEY_PEM \
+    "-----BEGIN PUBLIC KEY-----\n" \
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4FrDm9941luE7gKv4YQhuLHPmraw\n" \
+    "+64gJsWQh+zqNfV9WvxZUzcIV5J1eRCVJ+02lO4P2qOIoMZl4NTsAt5YdA==\n" \
+    "-----END PUBLIC KEY-----\n"
 
 #define WATER_OTA_ROOT_CA \
     "-----BEGIN CERTIFICATE-----\n" \
