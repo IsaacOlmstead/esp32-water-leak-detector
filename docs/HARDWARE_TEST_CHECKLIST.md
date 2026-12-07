@@ -4,6 +4,14 @@ These checks are not complete until performed on the actual ESP32-C3
 SuperMini and connected modules. Record measurements and observations. Do not
 connect an uncertain signal to a GPIO pin.
 
+## Safety hold
+
+An ESP32-C3 became excessively hot when inserted into the breadboard. The
+cause has not been established. Do not power the board in that breadboard
+configuration until the electrical problem is diagnosed and resolved. This
+observation does not establish that either the board or the breadboard is
+defective.
+
 ## Before applying power
 
 - [ ] PASS  [ ] FAIL — Verify the board and peripheral pin labels against their
@@ -27,9 +35,9 @@ connect an uncertain signal to a GPIO pin.
 
 ## First power-on with nothing connected
 
-After private Wi-Fi credentials are configured, power only the ESP32-C3
-SuperMini over USB. Leave the flowmeter, pressure sensor, and SD card
-disconnected.
+After the safety hold above has been cleared and private Wi-Fi credentials
+are configured, power only the ESP32-C3 SuperMini over USB. Leave the
+flowmeter, pressure sensor, and SD card disconnected.
 
 - [ ] PASS  [ ] FAIL — Confirm it boots without a crash or repeated reboot.
 - [ ] PASS  [ ] FAIL — Open the dashboard and confirm flow is reported as
