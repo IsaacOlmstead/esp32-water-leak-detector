@@ -18,12 +18,18 @@ defective.
   documentation.
 - [ ] PASS  [ ] FAIL — Identify the flowmeter output circuit (for example,
   open-collector or push-pull) from its datasheet or measurement.
-- [ ] PASS  [ ] FAIL — Measure/confirm the flowmeter output voltage and pulse
-  polarity before wiring it to GPIO10. Never connect a 5 V signal directly to
-  an ESP32-C3 GPIO; use a suitable 3.3 V pull-up or level shifter as required.
+- [ ] PASS  [ ] FAIL — For the proposed flowmeter divider, verify that the
+  4.7 kΩ series resistor and two 22 kΩ resistors in parallel are connected as
+  shown in the README. This calculates to about 3.50 V from a nominal 5 V
+  signal, above the ESP32-C3 GPIO level; do not connect this divider to GPIO10
+  until the output voltage is safe and measured. Do not add an external 3.3 V
+  pull-up or connect a 5 V signal directly to GPIO10.
+- [ ] PASS  [ ] FAIL — Confirm the flowmeter pulse polarity and measure its
+  output voltage before connecting it to GPIO10.
 - [ ] PASS  [ ] FAIL — Verify the pressure sensor supply and output range.
   Measure the 5.1 kΩ/10 kΩ divider values and calculate its output ratio
-  (about 1.51:1).
+  (about 1.51:1). Compare it with the firmware's nominal 2.0 correction and
+  resolve the mismatch before relying on pressure readings.
 - [ ] PASS  [ ] FAIL — With the sensor connected to the divider but not to the
   ESP32 ADC, use a multimeter to confirm the divider output stays within the
   ADC-safe voltage range across the sensor's expected range. Never connect
