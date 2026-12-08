@@ -1178,23 +1178,23 @@ void testWifiFallbackAndBackoff() {
 }
 
 void testPressureConversionAndRange() {
-    const PressureReading low = pressureFromAdcMilliVolts(332);
+    const PressureReading low = pressureFromAdcMilliVolts(250);
     require(low.valid, "pressure at the low sensor range is accepted");
-    requireNear(low.pressurePsi, 0.05, 0.1,
+    requireNear(low.pressurePsi, 0.0, 0.1,
                 "low sensor voltage maps to approximately zero PSI");
 
-    const PressureReading midpoint = pressureFromAdcMilliVolts(1656);
+    const PressureReading midpoint = pressureFromAdcMilliVolts(1250);
     require(midpoint.valid, "mid-range pressure voltage is accepted");
     requireNear(midpoint.pressurePsi, 75.0, 0.1,
                 "midpoint sensor voltage maps to 75 PSI");
 
-    const PressureReading high = pressureFromAdcMilliVolts(2980);
+    const PressureReading high = pressureFromAdcMilliVolts(2250);
     require(high.valid, "pressure at the high sensor range is accepted");
     requireNear(high.pressurePsi, 150.0, 0.1,
                 "high sensor voltage maps to 150 PSI");
-    require(!pressureFromAdcMilliVolts(331).valid,
+    require(!pressureFromAdcMilliVolts(249).valid,
             "voltage below the expected sensor range is a fault");
-    require(!pressureFromAdcMilliVolts(2981).valid,
+    require(!pressureFromAdcMilliVolts(2251).valid,
             "voltage above the expected sensor range is a fault");
 }
 

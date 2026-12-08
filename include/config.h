@@ -29,7 +29,7 @@ namespace PressureConfig {
 // UNVERIFIED: confirm sensor model, divider resistors, wiring, and calibration
 // against the actual hardware before relying on pressure readings.
 constexpr std::uint8_t kSamplesPerReading = 8;
-constexpr double kDividerRatio = 1.51;
+constexpr double kDividerRatio = 2.0;
 constexpr double kMinimumSensorVoltage = 0.5;
 constexpr double kMaximumSensorVoltage = 4.5;
 constexpr double kMaximumPressurePsi = 150.0;

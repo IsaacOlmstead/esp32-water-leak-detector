@@ -68,7 +68,7 @@ They have **not** been confirmed on a physical board.
 
 | Signal | ESP32-C3 SuperMini pin |
 | --- | --- |
-| Flowmeter pulse | GPIO10 |
+| Flowmeter pulse | GPIO10 (divider junction) |
 | Pressure ADC | GPIO0 |
 | SD SCK | GPIO4 |
 | SD MISO | GPIO5 |
@@ -79,8 +79,8 @@ They have **not** been confirmed on a physical board.
 
 Power the pressure sensor from its specified 5 V supply and connect its ground
 to ESP32 ground. Do not connect its 0.5–4.5 V output directly to GPIO0. Use the
-divider below, with the 5.1 kΩ resistor on the sensor side and the 10 kΩ
-resistor from the ADC node to ground:
+proposed divider below, with the 5.1 kΩ resistor on the sensor side and the
+10 kΩ resistor from the ADC node to ground:
 
 ```text
 Sensor OUT (0.5–4.5 V) --[ 5.1 kΩ ]--+-- GPIO0 / ADC
@@ -90,21 +90,51 @@ Sensor OUT (0.5–4.5 V) --[ 5.1 kΩ ]--+-- GPIO0 / ADC
 Sensor GND --------------------------+-- ESP32 GND
 ```
 
-The divider ratio is `(5.1 kΩ + 10 kΩ) / 10 kΩ = 1.51`, matching the
-configured correction in `include/config.h`. Expected ADC-node voltages are
-about **0.33 V** at a 0.5 V sensor output and **2.98 V** at a 4.5 V output.
-These are calculated values, not measured readings. Confirm the resistor
-values and measure the ADC node before connecting it.
+The firmware's nominal divider correction is **2.0**. The proposed 5.1 kΩ
+and 10 kΩ resistors calculate to a divider ratio of
+`(5.1 kΩ + 10 kΩ) / 10 kΩ = 1.51`, so the proposed values do not match that
+nominal correction. For those resaistors, expected ADC-node voltages are about
+**0.33 V** at a 0.5 V sensor output and **2.98 V** at a 4.5 V output. These
+are calculated values, not measured readings. Measure the actual divider and
+resolve the mismatch before relying on pressure readings.
 
 **ESP32-C3 GPIO pins are 3.3 V only.** Never apply 5 V to an ESP32 pin.
 
 ### Flowmeter and SD module
 
-The flow input uses GPIO10 with an internal pull-up. **Measure and identify
-the flowmeter's output circuit, voltage, and pulse polarity before connecting
-it.** Do not connect an unknown or 5 V output directly to GPIO10. Use a
-3.3 V-compatible interface or level shifter if the measured output requires
-one.
+The firmware's flow pulse counter remains on GPIO10. The proposed flowmeter
+connections and three-resistor divider are:
+
+- Red → ESP32 5V
+- Black → ESP32 GND
+- Yellow → 4.7 kΩ resistor → GPIO10 junction
+- GPIO10 junction → one 22 kΩ resistor → GND
+- GPIO10 junction → a second 22 kΩ resistor → GND
+
+The two 22 kΩ resistors are in parallel, giving an equivalent lower resistance
+of 11 kΩ:
+
+```text
+Flowmeter red (5V)  ------------------- ESP32 5V
+Flowmeter black (GND) ----------------- ESP32 GND
+Flowmeter yellow --[ 4.7 kΩ ]--+------- GPIO10
+                               |
+                    +----------+----------+
+                    |                     |
+                 [ 22 kΩ ]             [ 22 kΩ ]
+                    |                     |
+                    +----------+----------+
+                               |
+                              GND
+```
+
+**Voltage check:** With a nominal 5 V high signal, this divider calculates to
+`5 × 11 / (4.7 + 11) ≈ 3.50 V`, not 3.09 V. That is above the ESP32-C3's
+stated 3.3 V GPIO level. Do not connect this exact divider to GPIO10 until the
+divider is corrected and the measured voltage is within the GPIO's safe range.
+Do not connect a 5 V signal directly to GPIO10 or add an external 3.3 V
+pull-up. The firmware's existing internal `INPUT_PULLUP` setting and GPIO10
+pulse-counter configuration are unchanged.
 
 Check the SD module's supply and logic-level requirements, pin labels, and
 ground before wiring it. The firmware uses SPI pins shown above and does not
