@@ -167,9 +167,9 @@ table, and alignment gap. Each OTA image must fit in one `0x1F0000` slot.
    ```
 
    Set the primary Wi-Fi credentials, backup password, and any local
-   overrides in `include/secrets.h`. The example's non-secret backup network
-   name is `J&J`; do not put real network names or passwords in tracked files.
-   The local header is ignored by Git.
+   overrides in `include/secrets.h`. The example uses placeholder SSIDs; do
+   not put real network names or passwords in tracked files. The local header
+   is ignored by Git.
 
 2. Generate a storage API token and enter its output as
    `WATER_STORAGE_API_TOKEN` in `include/secrets.h`:

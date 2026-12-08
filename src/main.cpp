@@ -52,7 +52,7 @@
 #endif
 
 #ifndef WATER_WIFI_BACKUP_SSID
-#define WATER_WIFI_BACKUP_SSID "J&J"
+#define WATER_WIFI_BACKUP_SSID "YOUR_BACKUP_WIFI_SSID"
 #endif
 
 #ifndef WATER_WIFI_BACKUP_PASSWORD
@@ -888,29 +888,6 @@ void networkTask(void*) {
     setupDashboardRoutes();
     webServer.begin();
     networkTaskReady.store(true, std::memory_order_release);
-    const int scannedNetworks = WiFi.scanNetworks();
-bool primaryNetworkVisible = false;
-
-Serial.printf("Wi-Fi scan found %d networks:\n", scannedNetworks);
-
-for (int index = 0; index < scannedNetworks; ++index) {
-    const String scannedSsid = WiFi.SSID(index);
-
-    Serial.printf(
-        "  SSID='%s' | RSSI=%d dBm | Channel=%d | Security=%d\n",
-        scannedSsid.c_str(),
-        WiFi.RSSI(index),
-        WiFi.channel(index),
-        static_cast<int>(WiFi.encryptionType(index)));
-
-    primaryNetworkVisible =
-        primaryNetworkVisible || scannedSsid == WATER_WIFI_SSID;
-}
-
-Serial.printf("Configured primary %s\n",
-              primaryNetworkVisible ? "visible" : "not visible");
-
-WiFi.scanDelete();
     WifiFailover failover;
     bool accessPointFallbackAttempted = false;
     bool accessPointFallback = false;

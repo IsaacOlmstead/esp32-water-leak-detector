@@ -63,9 +63,9 @@ flowmeter, pressure sensor, and SD card disconnected.
   the dashboard reports the primary profile connected without showing an
   SSID or password.
 - [ ] PASS  [ ] FAIL — Make the primary network unavailable and confirm the
-  bounded retry/backoff eventually connects to the configured backup network
-  (`J&J`). Confirm sensor monitoring continues during Wi-Fi retries and the
-  dashboard reports profile status without credentials.
+  bounded retry/backoff eventually connects to the configured backup network.
+  Confirm sensor monitoring continues during Wi-Fi retries and the dashboard
+  reports profile status without credentials.
 - [ ] PASS  [ ] FAIL — Confirm plausible pressure readings after checking the
   actual divider voltage with a meter. Disconnect or safely simulate an
   out-of-range sensor input and confirm the dashboard reports a pressure
