@@ -306,8 +306,6 @@ std::string DashboardApi::statusJson() const {
            << ",\"sd_status\":" << jsonString(status_.sdStatus)
            << ",\"sd_message\":" << jsonString(status_.sdMessage)
            << ",\"sd_error\":" << jsonString(status_.sdError)
-           << ",\"ota_status\":" << jsonString(status_.otaStatus)
-           << ",\"ota_error\":" << jsonString(status_.otaError)
            << ",\"last_updated\":" << jsonString(status_.lastUpdated) << '}';
     return output.str();
 }

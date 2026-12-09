@@ -83,22 +83,6 @@ flowmeter, pressure sensor, and SD card disconnected.
   invalid or oversized CSV is rejected and an existing daily file is never
   overwritten. Do not expose the token or device to the public internet.
 
-## OTA and recovery checks
-
-- [ ] PASS  [ ] FAIL — Confirm the running firmware version, configured
-  `0x1F0000` (2,031,616-byte) OTA slot size, and exact signed release manifest
-  size/SHA-256 before testing an update.
-- [ ] PASS  [ ] FAIL — Install a real signed release over HTTPS and confirm
-  the device verifies the signature and image hash, boots the new firmware,
-  starts monitoring/dashboard tasks, and confirms the image only after
-  startup validation.
-- [ ] PASS  [ ] FAIL — In a controlled test, use a deliberately
-  non-confirming test image or other documented safe failure path to verify
-  rollback selects the previously working firmware. Do not interrupt power
-  during an update unless the test plan explicitly permits it.
-- [ ] PASS  [ ] FAIL — Verify a USB/serial recovery path is available and
-  documented before relying on OTA for recovery.
-
 ## Results
 
 - Board/revision: ______________________________

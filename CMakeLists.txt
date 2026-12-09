@@ -18,8 +18,6 @@ add_library(water_monitor_core
     src/settings_store.cpp
     src/simulator.cpp
     src/state_store.cpp
-    src/update_simulator.cpp
-    src/version.cpp
     src/wifi_failover.cpp
 )
 target_include_directories(water_monitor_core PUBLIC include)

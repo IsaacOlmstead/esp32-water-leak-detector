@@ -12,8 +12,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <esp_ota_ops.h>
-#include <esp_partition.h>
 #include <esp_system.h>
 #include <errno.h>
 #include <lwip/sockets.h>
@@ -25,17 +23,9 @@
 #include "flow_sensor_status.h"
 #include "flow_monitor.h"
 #include "leak_detector.h"
-#include "ota_updater.h"
-#include "ota_startup_validation.h"
 #include "pressure_sensor.h"
 #include "sd_csv_api.h"
 #include "wifi_failover.h"
-
-#if __has_include("ota_trust.h")
-#include "ota_trust.h"
-#else
-#include "ota_trust.example.h"
-#endif
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -62,14 +52,6 @@
 #ifndef WATER_STORAGE_API_TOKEN
 #define WATER_STORAGE_API_TOKEN ""
 #endif
-
-#if !defined(CONFIG_APP_ROLLBACK_ENABLE)
-#error "OTA updates require ESP-IDF application rollback support"
-#endif
-
-extern "C" bool verifyRollbackLater() {
-    return true;
-}
 
 namespace {
 struct RuntimeStatus {
@@ -173,9 +155,11 @@ std::atomic<bool> sdMounted{false};
 std::atomic<bool> sdLoggingDegraded{false};
 std::atomic<bool> sensorReady{false};
 std::atomic<bool> flowPulseObserved{false};
-std::atomic<bool> networkTaskReady{false};
-std::atomic<bool> monitorCycleCompleted{false};
 std::atomic<WifiPublicStatus> wifiStatus{WifiPublicStatus::WaitingForPrimary};
+std::atomic<WifiNetwork> currentWifiNetwork{WifiNetwork::Primary};
+std::atomic<bool> wifiConnected{false};
+std::atomic<bool> wifiAttemptFailed{false};
+std::atomic<std::uint8_t> lastDisconnectReason{0};
 RuntimeStatus runtimeStatus;
 MonitorContext monitorContext;
 QueueHandle_t storageQueue = nullptr;
@@ -430,7 +414,6 @@ void monitorTask(void*) {
                 Serial.println("NVS monitor state save failed");
             }
         }
-        monitorCycleCompleted.store(true, std::memory_order_release);
     }
 }
 
@@ -495,67 +478,6 @@ void storageTask(void*) {
     }
 }
 
-void rollbackPendingOta(const char* reason) {
-    Serial.print("OTA boot validation failed: ");
-    Serial.println(reason);
-    setOtaStatus(OtaPublicStatus::Failed, OtaPublicError::BootValidation);
-    const esp_err_t result = esp_ota_mark_app_invalid_rollback_and_reboot();
-    if (result != ESP_OK) {
-        Serial.printf("OTA rollback request failed: %s\n",
-                      esp_err_to_name(result));
-    }
-    ESP.restart();
-}
-
-bool validateOtaBoot(bool essentialTasksStarted) {
-    const esp_partition_t* running = esp_ota_get_running_partition();
-    if (running == nullptr) {
-        Serial.println("OTA running partition is unavailable");
-        setOtaStatus(OtaPublicStatus::Failed,
-                     OtaPublicError::BootValidation);
-        return false;
-    }
-    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
-    const esp_err_t stateResult = esp_ota_get_state_partition(running, &state);
-
-    if (stateResult == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY) {
-        setOtaStatus(OtaPublicStatus::Validating);
-        if (!essentialTasksStarted) {
-            rollbackPendingOta(
-                "required network or monitoring task did not start");
-            return false;
-        }
-        const esp_err_t result = esp_ota_mark_app_valid_cancel_rollback();
-        if (result != ESP_OK) {
-            Serial.printf("OTA validation confirmation failed: %s\n",
-                          esp_err_to_name(result));
-            rollbackPendingOta("could not confirm the new image");
-            return false;
-        }
-        Serial.println("OTA boot validation passed");
-        setOtaStatus(OtaPublicStatus::Confirmed);
-        return true;
-    }
-
-    if (stateResult != ESP_OK && stateResult != ESP_ERR_NOT_FOUND) {
-        Serial.printf("OTA image state could not be read: %s\n",
-                      esp_err_to_name(stateResult));
-        rollbackPendingOta("could not read the running image state");
-        return false;
-    }
-    if (!essentialTasksStarted) {
-        setOtaStatus(OtaPublicStatus::Failed, OtaPublicError::ServiceStart);
-        return false;
-    }
-    if (esp_ota_get_last_invalid_partition() != nullptr) {
-        setOtaStatus(OtaPublicStatus::RolledBack,
-                     OtaPublicError::BootValidation);
-        return true;
-    }
-    setOtaStatus(OtaPublicStatus::Ready);
-    return true;
-}
-
 bool validDate(const String& date) {
     if (date.length() != 10 || date[4] != '-' || date[7] != '-') {
         return false;
@@ -615,7 +537,6 @@ bool requireStorageApiToken() {
 }
 
 String dashboardStatusJson() {
-    const OtaStatusSnapshot ota = otaStatusSnapshot();
     const bool mounted = sdMounted.load(std::memory_order_relaxed);
     const bool degraded = sdLoggingDegraded.load(std::memory_order_relaxed);
     const RuntimeStatus status = currentRuntimeStatus();
@@ -671,10 +592,6 @@ String dashboardStatusJson() {
     body += mounted
                 ? (degraded ? "Check card status and local serial logs." : "")
                 : "Check card seating, power, and FAT format.";
-    body += "\",\"ota_status\":\"";
-    body += otaStatusText(ota.status);
-    body += "\",\"ota_error\":\"";
-    body += otaErrorText(ota.error);
     body += "\",\"last_updated\":\"";
     body += status.lastUpdated;
     body += "\"}";
@@ -872,11 +789,57 @@ bool startDashboardAccessPoint() {
     return true;
 }
 
+void startWifiAttempt(WifiNetwork target, WifiFailover& failover) {
+    currentWifiNetwork.store(target, std::memory_order_relaxed);
+    wifiAttemptFailed.store(false, std::memory_order_release);
+    lastDisconnectReason.store(0, std::memory_order_relaxed);
+    const char* ssid = target == WifiNetwork::Primary
+                           ? WATER_WIFI_SSID
+                           : WATER_WIFI_BACKUP_SSID;
+    const char* password = target == WifiNetwork::Primary
+                               ? WATER_WIFI_PASSWORD
+                               : WATER_WIFI_BACKUP_PASSWORD;
+    const char* network = target == WifiNetwork::Primary ? "primary" : "backup";
+
+    Serial.printf("Wi-Fi: attempting %s profile\n", network);
+    if (ssid[0] == '\0') {
+        Serial.printf("Wi-Fi: %s SSID is not configured\n", network);
+        wifiAttemptFailed.store(false, std::memory_order_release);
+        failover.failAttempt(millis());
+        return;
+    }
+
+    WiFi.disconnect(false, true);
+    const wl_status_t beginStatus = WiFi.begin(ssid, password);
+    lastDisconnectReason.store(0, std::memory_order_relaxed);
+    wifiAttemptFailed.store(false, std::memory_order_release);
+    if (beginStatus == WL_CONNECT_FAILED) {
+        Serial.printf("Wi-Fi: %s profile begin failed\n", network);
+        wifiAttemptFailed.store(true, std::memory_order_release);
+    }
+}
+
 void networkTask(void*) {
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(false);
     WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
-        if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
-            Serial.printf("Wi-Fi station disconnected, reason=%u\n",
-                          info.wifi_sta_disconnected.reason);
+        if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+            const WifiNetwork target =
+                currentWifiNetwork.load(std::memory_order_relaxed);
+            Serial.printf("Wi-Fi: associated with %s profile\n",
+                          target == WifiNetwork::Primary ? "primary" : "backup");
+        } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+            wifiAttemptFailed.store(false, std::memory_order_release);
+            Serial.print("Wi-Fi: got IP ");
+            Serial.println(IPAddress(info.got_ip.ip_info.ip.addr));
+        } else if (event == ARDUINO_EVENT_WIFI_STA_LOST_IP) {
+            Serial.println("Wi-Fi: lost IP");
+        } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+            const auto reason = info.wifi_sta_disconnected.reason;
+            lastDisconnectReason.store(reason, std::memory_order_relaxed);
+            wifiAttemptFailed.store(true, std::memory_order_release);
+            Serial.printf("Wi-Fi: disconnected, reason=%u\n",
+                          static_cast<unsigned>(reason));
         } else if (event == ARDUINO_EVENT_WIFI_AP_START) {
             Serial.println("Dashboard hotspot radio started");
         } else if (event == ARDUINO_EVENT_WIFI_AP_STACONNECTED) {
@@ -884,10 +847,11 @@ void networkTask(void*) {
         }
     });
     WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(false);
+    if (!WiFi.setTxPower(WIFI_POWER_8_5dBm)) {
+        Serial.println("Wi-Fi: could not set requested transmit power");
+    }
     setupDashboardRoutes();
     webServer.begin();
-    networkTaskReady.store(true, std::memory_order_release);
     WifiFailover failover;
     bool accessPointFallbackAttempted = false;
     bool accessPointFallback = false;
@@ -895,10 +859,19 @@ void networkTask(void*) {
     for (;;) {
         const bool connected = WiFi.status() == WL_CONNECTED;
         const std::uint32_t now = millis();
+        if (connected && accessPointFallback) {
+            WiFi.softAPdisconnect(false);
+            WiFi.mode(WIFI_STA);
+            accessPointFallback = false;
+            accessPointFallbackAttempted = false;
+            Serial.println("Wi-Fi: dashboard hotspot stopped after reconnect");
+        }
         if (!connected && !accessPointFallbackAttempted &&
             failover.initialProfilesExhausted()) {
             accessPointFallbackAttempted = true;
-            if (WiFi.mode(WIFI_AP)) {
+            Serial.println(
+                "Wi-Fi: both profiles exhausted; retry round paused");
+            if (WiFi.mode(WIFI_AP_STA)) {
                 accessPointFallback = startDashboardAccessPoint();
             }
             if (!accessPointFallback) {
@@ -906,30 +879,21 @@ void networkTask(void*) {
             }
         }
 
-        const auto attempt = accessPointFallback
-                                 ? std::optional<WifiNetwork>{}
-                                 : failover.poll(now, connected);
+        const bool attemptFailed =
+            wifiAttemptFailed.exchange(false, std::memory_order_acq_rel);
+        const bool timedOut = !connected && failover.attemptTimedOut(now);
+        if (!connected && (attemptFailed || timedOut)) {
+            Serial.printf("Wi-Fi: attempt failed, reason=%u%s\n",
+                          static_cast<unsigned>(
+                              lastDisconnectReason.load(
+                                  std::memory_order_relaxed)),
+                          timedOut ? " (timeout)" : "");
+        }
+        const auto attempt = failover.poll(now, connected, attemptFailed);
         wifiStatus.store(failover.status(connected),
                          std::memory_order_relaxed);
         if (attempt.has_value()) {
-            WiFi.disconnect(false, false);
-            if (*attempt == WifiNetwork::Primary) {
-                if (strlen(WATER_WIFI_SSID) == 0) {
-                    Serial.println(
-                        "Primary Wi-Fi SSID is not configured in secrets.h");
-                    failover.failAttempt(millis());
-                } else {
-                    WiFi.begin(WATER_WIFI_SSID, WATER_WIFI_PASSWORD);
-                }
-            } else if (strlen(WATER_WIFI_BACKUP_SSID) == 0 ||
-                       strlen(WATER_WIFI_BACKUP_PASSWORD) == 0) {
-                Serial.println(
-                    "Backup Wi-Fi credentials are not configured in secrets.h");
-                failover.failAttempt(millis());
-            } else {
-                WiFi.begin(WATER_WIFI_BACKUP_SSID,
-                           WATER_WIFI_BACKUP_PASSWORD);
-            }
+            startWifiAttempt(*attempt, failover);
             wifiStatus.store(failover.status(false),
                              std::memory_order_relaxed);
         }
@@ -954,7 +918,7 @@ void networkTask(void*) {
         }
         wifiStatus.store(failover.status(WiFi.status() == WL_CONNECTED),
                          std::memory_order_relaxed);
-        taskYIELD();
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 }  // namespace
@@ -1005,24 +969,6 @@ void setup() {
         sdLoggingDegraded.store(true, std::memory_order_relaxed);
         Serial.println("SD storage task could not start; monitoring continues");
     }
-    const std::uint32_t startupCheckStarted = millis();
-    while (networkStarted && monitorStarted &&
-           !otaStartupReady(
-               networkStarted,
-               networkTaskReady.load(std::memory_order_acquire),
-               monitorStarted,
-               monitorCycleCompleted.load(std::memory_order_acquire)) &&
-           millis() - startupCheckStarted < 5000U) {
-        delay(10);
-    }
-    const bool bootValidated = validateOtaBoot(otaStartupReady(
-        networkStarted, networkTaskReady.load(std::memory_order_acquire),
-        monitorStarted,
-        monitorCycleCompleted.load(std::memory_order_acquire)));
-
-    if (bootValidated && !startOtaUpdater()) {
-        setOtaStatus(OtaPublicStatus::Failed, OtaPublicError::ServiceStart);
-    }
 }
 
 void loop() { taskYIELD(); }
@@ -1033,7 +979,6 @@ void loop() { taskYIELD(); }
 #include "file_settings_store.h"
 #include "flow_monitor.h"
 #include "simulator.h"
-#include "version.h"
 
 #include <charconv>
 #include <cmath>
@@ -1067,8 +1012,6 @@ void printUsage(std::ostream& output) {
               "  --clock-unavailable           Use uptime without a calendar time\n"
               "  --restart-after N             Reload state after N samples\n"
               "  --sim-pulse-width-us N         Synthetic pulse width (default 1000)\n"
-              "  --current-version X.Y.Z       Current firmware version\n"
-              "  --available-version X.Y.Z     Simulated release version\n"
               "  --help                        Show this help\n";
 }
 
@@ -1104,9 +1047,7 @@ std::string optionValue(int& index, int argc, char** argv) {
     return argv[++index];
 }
 
-SimulatorConfig parseArguments(int argc, char** argv,
-                               std::string& currentVersion,
-                               std::string& availableVersion) {
+SimulatorConfig parseArguments(int argc, char** argv) {
     SimulatorConfig config;
     for (int index = 1; index < argc; ++index) {
         const std::string option = argv[index];
@@ -1186,29 +1127,18 @@ SimulatorConfig parseArguments(int argc, char** argv,
         } else if (option == "--restart-after") {
             config.restartAfterSamples =
                 parseNumber<std::size_t>(optionValue(index, argc, argv), option);
-        } else if (option == "--current-version") {
-            currentVersion = optionValue(index, argc, argv);
-        } else if (option == "--available-version") {
-            availableVersion = optionValue(index, argc, argv);
         } else {
             throw std::invalid_argument("unknown option: " + option);
         }
     }
     config.settings.validate();
-    if (currentVersion.empty() != availableVersion.empty()) {
-        throw std::invalid_argument(
-            "provide both --current-version and --available-version");
-    }
     return config;
 }
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
-        std::string currentVersion;
-        std::string availableVersion;
-        const SimulatorConfig config =
-            parseArguments(argc, argv, currentVersion, availableVersion);
+        const SimulatorConfig config = parseArguments(argc, argv);
         const SimulationResult result = runSimulation(config);
 
         std::cout << "Samples: " << result.sampleCount << '\n'
@@ -1233,12 +1163,6 @@ int main(int argc, char** argv) {
         if (!result.persistenceAvailable) {
             std::cout << "State persistence error: "
                       << result.persistenceError << '\n';
-        }
-        if (!currentVersion.empty()) {
-            std::cout << (isNewerVersion(availableVersion, currentVersion)
-                              ? "Update available: "
-                              : "No newer version: ")
-                      << availableVersion << '\n';
         }
         return 0;
     } catch (const std::exception& error) {

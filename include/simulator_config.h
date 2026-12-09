@@ -5,9 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <memory>
 #include <optional>
-#include "update_simulator.h"
 
 struct SimulatorConfig {
     MonitorSettings settings;
@@ -23,5 +21,4 @@ struct SimulatorConfig {
     std::filesystem::path outputDirectory = "sim-data";
     std::filesystem::path stateFile;
     std::filesystem::path settingsFile;
-    std::shared_ptr<UpdateSimulator> updateSimulator;
 };

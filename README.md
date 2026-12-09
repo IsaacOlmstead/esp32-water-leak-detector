@@ -12,9 +12,7 @@ testing observed a connection to the configured Wi-Fi network, primary/backup
 Wi-Fi failover (switching can take time), and access to the dashboard over the
 network. These observations do not verify every feature or peripheral. The SD
 module, flowmeter, and pressure sensor were not connected during recent
-testing. A recent OTA attempt failed while resolving GitHub's DNS name, before
-a manifest could be retrieved; no on-device signature verification,
-installation, boot confirmation, or rollback has been demonstrated.
+testing.
 
 **Hardware safety hold:** An ESP32-C3 became excessively hot when inserted
 into the breadboard. The cause has not been established. Do not power the board
@@ -41,13 +39,8 @@ hardware verification.
 - Wi-Fi primary/backup retry logic: connection and failover have been
   observed; switching can take time. NTP and mDNS behavior are not fully
   verified.
-- Signed-release OTA checking, image verification, dual-slot installation,
-  and startup validation are implemented in firmware. The recent hardware
-  attempt stopped at GitHub DNS resolution; successful OTA and recovery remain
-  unverified.
 - The host simulator and CMake test suite exercise monitoring, simulated
-  storage, dashboard, and update logic. They do not prove physical hardware or
-  real OTA/rollback behavior.
+  storage, and dashboard logic. They do not prove physical hardware behavior.
 
 ## Hardware
 
@@ -150,13 +143,11 @@ NVS, and measurement logs use the removable SD card.
 | Partition | Type | Offset | Size |
 | --- | --- | ---: | ---: |
 | NVS | data/nvs | `0x9000` | `0x5000` |
-| OTA metadata | data/ota | `0xE000` | `0x2000` |
-| OTA slot 0 | app/ota_0 | `0x10000` | `0x1F0000` (2,031,616 bytes) |
-| OTA slot 1 | app/ota_1 | `0x200000` | `0x1F0000` (2,031,616 bytes) |
+| Firmware | app/factory | `0x10000` | `0x3E0000` (4,063,232 bytes) |
 | Core dump | data/coredump | `0x3F0000` | `0x10000` |
 
 The reserved range from `0x0` to `0x9000` contains the bootloader, partition
-table, and alignment gap. Each OTA image must fit in one `0x1F0000` slot.
+table, and alignment gap. Firmware updates must be performed over USB/serial.
 
 ## Fresh clone setup
 
@@ -182,29 +173,6 @@ table, and alignment gap. Each OTA image must fit in one `0x1F0000` slot.
    reduces casual access on a trusted local network; it is not a substitute
    for encrypted transport.
 
-3. OTA releases use the project's existing ECDSA P-256 keypair. Keep the
-   matching private key at
-   `~/.config/water-monitor-keys/ota-signing-private.pem`, outside the
-   repository, and do not commit or replace it casually. A replacement key
-   requires updating the trusted public key and firmware on devices before
-   using it to sign releases:
-
-   ```sh
-   mkdir -p "$HOME/.config/water-monitor-keys"
-   chmod 700 "$HOME/.config/water-monitor-keys"
-   cp include/ota_trust.example.h include/ota_trust.h
-   ```
-
-   The tracked `include/ota_trust.example.h` contains the release public key
-   and configured manifest URL. Copy it to the ignored `include/ota_trust.h`
-   only when you need a local override, and keep the public key, manifest URL,
-   and HTTPS root CA consistent with the release host. The private key stays
-   outside the repository.
-
-   The workflow checks that the signing private key matches the tracked
-   release public key before publishing. Never rotate only one side of this
-   keypair; existing devices trust the public key compiled into their firmware.
-
 ## Build, test, and USB upload
 
 The development environment is Linux Mint with VS Code and PlatformIO. Build
@@ -216,9 +184,9 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-The latest recorded CMake test run passed all 22 tests. These are host tests,
-not hardware tests. `pio test -e native` currently fails to link with
-unresolved project symbols, so no PlatformIO native test cases run.
+The CMake native test executable passes; these are host tests, not hardware
+tests. `pio test -e native` builds but currently reports zero test cases, so
+use the CMake commands above to run the native test suite.
 
 Build the ESP32-C3 firmware:
 
@@ -278,7 +246,7 @@ Public GET routes:
 - `/` — dashboard page.
 - `/chart.js` — locally compiled chart renderer.
 - `/api/status` — current flow, pressure, leak, Wi-Fi profile status, SD, and
-  OTA status.
+  storage status.
 - `/api/history?range=24h` or `/api/history?range=14d` — aggregate history
   (5-minute buckets for 24 hours and hourly buckets for 14 days).
 
@@ -295,8 +263,7 @@ token-entry field. CSV imports are limited to 32 KiB, validated, and do not
 replace an existing daily file.
 
 The dashboard and aggregate history are public and read-only. There is no
-settings editor or firmware-update action in the dashboard/API; the page only
-shows OTA status. Invalid route parameters and unsupported routes are rejected.
+settings editor. Invalid route parameters and unsupported routes are rejected.
 
 All device HTTP routes use the same `ReliableWebServer` socket writer. It
 accounts for partial writes, waits and retries on temporary no-progress writes
@@ -371,73 +338,6 @@ the SD card; before network time is available, the firmware uses an uptime
 log name. If the SD card is unavailable or logging falls behind, monitoring
 continues but some samples may not be logged.
 
-## Signed OTA releases
-
-The ESP32 updater is implemented to fetch the configured release manifest over
-HTTPS, verify its ECDSA/SHA-256 signature, board and version, and check the
-image size and SHA-256 while writing to the inactive OTA slot. It starts after
-essential network and monitoring tasks have started and a monitoring sample
-cycle has completed. A pending image is confirmed only after startup
-validation. The dashboard reports update status but cannot start an update.
-The recent hardware attempt failed at GitHub DNS lookup before manifest
-retrieval. Therefore, no hardware signature verification, image installation,
-boot confirmation, or rollback has been demonstrated. The host update
-simulator uses test data and a fake signature verifier; it does not perform a
-real update.
-
-The `Signed firmware release` GitHub Actions workflow runs when a `vMAJOR.MINOR.PATCH`
-tag is pushed. It checks out that tag, builds with the version taken from the
-tag, generates the exact manifest format expected by the firmware, signs it
-with ECDSA/SHA-256, checks the signature and trusted public key, and publishes
-these two release assets:
-
-```text
-esp32-c3-supermini.bin
-esp32-c3-supermini.manifest
-```
-
-Add the private key as the repository Actions secret (the command reads it
-from the file without displaying its contents):
-
-```sh
-gh secret set OTA_SIGNING_PRIVATE_KEY \
-  --repo IsaacOlmstead/esp32-water-leak-detector \
-  < "$HOME/.config/water-monitor-keys/ota-signing-private.pem"
-```
-
-Push a version tag to publish a release. The current PlatformIO default is
-`1.1.0`; tags override the compiled firmware version automatically:
-
-```sh
-git tag -a v1.1.0 -m "Release v1.1.0"
-git push origin v1.1.0
-```
-
-Verify that both expected assets were published:
-
-```sh
-gh release view v1.1.0 \
-  --repo IsaacOlmstead/esp32-water-leak-detector \
-  --json assets --jq '.assets[].name'
-```
-
-For a local signed build, set the same version as its tag before building.
-The helper defaults to the private key path above and writes ignored files
-under `release-assets/`:
-
-```sh
-WATER_FIRMWARE_VERSION=1.1.0 pio run -e esp32-c3-supermini
-python3 scripts/release.py package \
-  --tag v1.1.0 \
-  --firmware .pio/build/esp32-c3-supermini/firmware.bin
-```
-
-The updater accepts only a newer version and requires the downloaded image
-length to match the signed manifest exactly. A connected device checks
-immediately when its updater starts and then periodically. **A real signed
-update, boot confirmation, rollback, and recovery have not been tested on
-hardware.** Do not rely on OTA as the only recovery path.
-
 ## Security notes and known limitations
 
 - The dashboard uses **plain HTTP**, not HTTPS. Keep the device on a trusted
@@ -464,12 +364,9 @@ hardware.** Do not rely on OTA as the only recovery path.
   pressure divider/calibration, SD module compatibility, mDNS, and physical
   pin behavior need hardware measurements. Wi-Fi connection and failover have
   been observed but are not full Wi-Fi verification.
-- Native tests do not verify ESP32 GPIO, ADC, NVS, SD, TLS, cryptographic
-  verification, actual OTA installation, or boot rollback.
-- Never commit `include/secrets.h`, `include/ota_trust.h`, the storage token,
-  passwords, or the OTA private key.
+- Native tests do not verify ESP32 GPIO, ADC, NVS, SD, or physical pin behavior.
+- Never commit `include/secrets.h`, the storage token, or passwords.
 
 See [`docs/HARDWARE_TEST_CHECKLIST.md`](docs/HARDWARE_TEST_CHECKLIST.md) for
-the pre-power, functional, OTA, and recovery checks. Until those checks pass
-on the actual hardware, the project remains **hardware-unverified and not
-release-ready**.
+the pre-power and functional checks. Until those checks pass on the actual
+hardware, the project remains **hardware-unverified**.

@@ -218,12 +218,6 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
         ++sampleIndex;
         ++result.sampleCount;
 
-        if (config.updateSimulator) {
-            config.updateSimulator->tick(
-                elapsedSeconds, config.wifiAvailable,
-                result.storageAvailable, true, true);
-        }
-
         if (config.restartAfterSamples > 0 &&
             sampleIndex == config.restartAfterSamples &&
             result.persistenceAvailable) {
@@ -256,17 +250,6 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
     if (!result.storageAvailable) {
         result.dashboardStatus.sdError =
             "Check storage availability; monitoring continued.";
-    }
-    if (config.updateSimulator) {
-        result.updateState = config.updateSimulator->state();
-        result.updateError = config.updateSimulator->lastError();
-        result.dashboardStatus.otaStatus =
-            result.updateError.empty() ? updateStateName(result.updateState)
-                                       : "failed";
-        if (!result.updateError.empty()) {
-            result.dashboardStatus.otaError =
-                "Update not installed; check local diagnostics and retry.";
-        }
     }
     try {
         std::filesystem::create_directories(config.outputDirectory);

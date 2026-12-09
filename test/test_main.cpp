@@ -6,14 +6,11 @@
 #include "flow_sensor_status.h"
 #include "hardware_interfaces.h"
 #include "leak_detector.h"
-#include "ota_startup_validation.h"
 #include "pressure_sensor.h"
 #include "pulse_width_filter.h"
 #include "sd_csv_api.h"
 #include "simulator.h"
 #include "state_store.h"
-#include "update_simulator.h"
-#include "version.h"
 #include "wifi_failover.h"
 
 #include <algorithm>
@@ -22,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <unordered_map>
 #include <regex>
 #include <sstream>
@@ -70,18 +68,6 @@ MonitorSettings settingsWithCalibration(double pulsesPerLiter) {
     settings.pulsesPerLiter = pulsesPerLiter;
     return settings;
 }
-
-std::vector<std::uint8_t> bytesFrom(const std::string& value) {
-    return {value.begin(), value.end()};
-}
-
-class TestSignatureVerifier final : public SignatureVerifier {
-public:
-    bool verify(const std::string& payload,
-                const std::string& signature) const override {
-        return !payload.empty() && signature == "valid-test-signature";
-    }
-};
 
 class FakePulseCounter final : public PulseCounter {
 public:
@@ -227,56 +213,6 @@ public:
     bool failExport = false;
 };
 
-std::string makeManifest(const std::vector<std::uint8_t>& firmware,
-                         const std::string& version = "1.1.0",
-                         const std::string& board = "esp32-c3-supermini",
-                         const std::string& signature =
-                             "valid-test-signature",
-                         const std::string& hashOverride = {}) {
-    const std::string hash =
-        hashOverride.empty() ? sha256Hex(firmware) : hashOverride;
-    return "version=" + version + "\nboard_name=" + board +
-           "\nfirmware_filename=water-monitor.bin\nsize=" +
-           std::to_string(firmware.size()) + "\nsha256=" + hash +
-           "\nsignature=" + signature + "\n";
-}
-
-std::shared_ptr<UpdateSimulator> makeUpdater(
-    const TestSignatureVerifier& verifier,
-    const std::vector<std::uint8_t>& firmware,
-    const std::string& manifest,
-    std::optional<std::size_t> interruptAfter = std::nullopt,
-    SimulatedUpdateFailure failure = SimulatedUpdateFailure::None) {
-    auto updater = std::make_shared<UpdateSimulator>(
-        "esp32-c3-supermini", "1.0.0", verifier, 3600, 20, 4);
-    updater->configureRelease(manifest, firmware, interruptAfter, failure);
-    return updater;
-}
-
-void requireFailedUpdateContinuesMonitoring(
-    const std::shared_ptr<UpdateSimulator>& updater, bool wifiAvailable,
-    const std::string& name) {
-    const TemporaryDirectory directory("update-" + name);
-    SimulatorConfig config;
-    config.settings.pulsesPerLiter = 330.0;
-    config.durationSeconds = 120;
-    config.outputDirectory = directory.path();
-    config.constantFlowLitersPerMinute = 2.0;
-    config.wifiAvailable = wifiAvailable;
-    config.updateSimulator = updater;
-    const SimulationResult result = runSimulation(config);
-    require(result.sampleCount == 12,
-            name + " update failure does not stop sampling");
-    require(result.finalState.totalVolumeLiters > 0.0,
-            name + " update failure does not stop flow accumulation");
-    require(!result.updateError.empty(), name + " reports update failure");
-    require(result.dashboardStatus.otaStatus == "failed" &&
-                result.dashboardStatus.otaError.find("local diagnostics") !=
-                    std::string::npos &&
-                result.dashboardStatus.otaError != result.updateError,
-            name + " dashboard reports a concise non-diagnostic OTA error");
-}
-
 std::string readFile(const std::filesystem::path& path) {
     std::ifstream input(path);
     if (!input) {
@@ -355,8 +291,6 @@ void testDashboardDataApiAndPrivacy() {
     status.sdStatus = "available";
     status.sdMessage = "Card mounted.";
     status.sdError = "Check card seating and power.";
-    status.otaStatus = "failed";
-    status.otaError = "Update download was interrupted; retry.";
     status.lastUpdated = "2026-12-01T00:00:10+00:00";
     DashboardApi api(directory.path(), status);
 
@@ -367,10 +301,6 @@ void testDashboardDataApiAndPrivacy() {
                 statusJson.find("\"sd_message\":\"Card mounted.\"") !=
                     std::string::npos &&
                 statusJson.find("\"sd_error\":\"Check card seating and power.\"") !=
-                    std::string::npos &&
-                statusJson.find("\"ota_status\":\"failed\"") !=
-                    std::string::npos &&
-                statusJson.find("\"ota_error\":\"Update download was interrupted; retry.\"") !=
                     std::string::npos &&
                 statusJson.find("wifi") == std::string::npos,
             "status API exposes required public monitor state");
@@ -450,10 +380,8 @@ void testDashboardDataApiAndPrivacy() {
                 "API response must not contain credential-like fields");
     }
     const std::string dashboardHtml = dashboardIndexHtml();
-    require(dashboardHtml.find("OTA UPDATE") != std::string::npos &&
-                dashboardHtml.find("otaError") != std::string::npos &&
-                dashboardHtml.find("sdError") != std::string::npos,
-            "dashboard displays concise OTA and SD status messages");
+    require(dashboardHtml.find("sdError") != std::string::npos,
+            "dashboard displays SD status messages");
     const std::regex privateUiTerms(
         R"regex(ssid|password|passwd|secret|api[_-]?key|private[_-]?key)regex",
         std::regex_constants::icase);
@@ -1022,7 +950,7 @@ void testSdCsvHistoryImportExportRoutes() {
             "storage control routes require a configured matching token");
 }
 
-void testClockFormattingAndVersions() {
+void testClockFormatting() {
     const auto utc = parseIso8601Utc("2026-11-30T23:30:00Z");
     require(utc.has_value(), "UTC timestamp parses");
     require(localDateKey(*utc, 60) == "2026-12-01",
@@ -1030,17 +958,6 @@ void testClockFormattingAndVersions() {
     require(formatIso8601Local(*utc, -300) ==
                 "2026-11-30T18:30:00-05:00",
             "timestamp includes local timezone offset");
-    require(isNewerVersion("v1.10.0", "1.9.9"),
-            "version comparison is numeric");
-    require(!isNewerVersion("1.2.3", "1.2.3"),
-            "equal version is not newer");
-    bool rejectedInvalidVersion = false;
-    try {
-        (void)isNewerVersion("latest", "1.0.0");
-    } catch (const std::invalid_argument&) {
-        rejectedInvalidVersion = true;
-    }
-    require(rejectedInvalidVersion, "invalid version is rejected");
 }
 
 void testSettingsImportAndTransactionalWrite() {
@@ -1108,7 +1025,7 @@ void testSettingsImportAndTransactionalWrite() {
             "settings export failure is reported without replacing old data");
 }
 
-void testWifiFallbackAndBackoff() {
+void testWifiFallbackRoundsAndTimeouts() {
     WifiFailover failover;
     const auto first = failover.poll(0, false);
     require(first == WifiNetwork::Primary,
@@ -1116,65 +1033,65 @@ void testWifiFallbackAndBackoff() {
     require(failover.status(false) ==
                 WifiPublicStatus::ConnectingToPrimary,
             "primary connection status is visible without credentials");
-    failover.failAttempt(0);
-    require(!failover.poll(1999, false).has_value(),
-            "Wi-Fi fallback waits through the first backoff");
-    const auto second = failover.poll(2000, false);
+    require(!failover.poll(WifiFailover::kAttemptTimeoutMillis - 1, false)
+                 .has_value(),
+            "an attempt remains active until its configured timeout");
+    const auto second = failover.poll(WifiFailover::kAttemptTimeoutMillis,
+                                      false);
     require(second == WifiNetwork::Primary,
-            "primary gets its second retry before backup");
-    failover.failAttempt(2000);
-    require(!failover.poll(6999, false).has_value(),
-            "second retry uses the longer backoff");
-    const auto third = failover.poll(7000, false);
-    require(third == WifiNetwork::Primary,
-            "primary receives the configured retry limit");
-    failover.failAttempt(7000);
-    require(!failover.poll(21999, false).has_value(),
-            "network switching waits for the final backoff");
-    const auto backup = failover.poll(22000, false);
+            "a timed-out primary attempt is retried once");
+    const auto backup = failover.poll(
+        WifiFailover::kAttemptTimeoutMillis + 1, false, true);
     require(backup == WifiNetwork::Backup &&
-                failover.status(false) ==
-                    WifiPublicStatus::ConnectingToBackup,
-            "backup is tried only after primary retries are exhausted");
+                failover.status(false) == WifiPublicStatus::ConnectingToBackup,
+            "a failed second primary attempt switches immediately to backup");
+    require(failover.poll(WifiFailover::kAttemptTimeoutMillis + 2, false,
+                          true) == WifiNetwork::Backup,
+            "backup receives two consecutive attempts");
+    require(!failover.poll(WifiFailover::kAttemptTimeoutMillis + 3, false,
+                           true)
+                 .has_value() &&
+                failover.initialProfilesExhausted(),
+            "both profiles exhausted starts the round pause");
+    const std::uint32_t pauseStarted =
+        WifiFailover::kAttemptTimeoutMillis + 3;
+    require(!failover
+                 .poll(pauseStarted + WifiFailover::kRoundPauseMillis - 1,
+                       false)
+                 .has_value(),
+            "the retry round stays paused for 60 seconds");
+    require(failover.poll(pauseStarted + WifiFailover::kRoundPauseMillis,
+                          false) == WifiNetwork::Primary,
+            "the primary round resumes after the pause");
+
     require(std::string(wifiPublicStatusText(
                 WifiPublicStatus::ConnectedToBackup)) ==
                 "Connected to backup",
             "public network status names the selected profile, not its SSID");
 
-    require(!failover.poll(22001, true).has_value() &&
-                failover.status(true) ==
+    WifiFailover reconnect;
+    require(reconnect.poll(0, false) == WifiNetwork::Primary,
+            "reconnect test begins with primary");
+    require(reconnect.poll(1, false, true) == WifiNetwork::Primary,
+            "a disconnect event triggers an immediate second attempt");
+    require(reconnect.poll(2, false, true) == WifiNetwork::Backup,
+            "the backup follows two failed primary attempts");
+    require(!reconnect.poll(3, true).has_value() &&
+                reconnect.status(true) ==
                     WifiPublicStatus::ConnectedToBackup,
-            "successful backup connection becomes the active network");
-    require(!failover.poll(100000, true).has_value() &&
-                failover.status(true) ==
-                    WifiPublicStatus::ConnectedToBackup,
-            "connected backup is not displaced by primary retries");
-    require(!failover.poll(100001, false).has_value(),
-            "disconnect begins a bounded retry delay");
-    require(failover.poll(102001, false) == WifiNetwork::Backup,
-            "reconnect attempts remain on the previously active network");
+            "a successful backup becomes the active network");
+    require(!reconnect.poll(4, true).has_value() &&
+                reconnect.poll(5, false) == WifiNetwork::Backup,
+            "a lost connection retries the previously active profile");
 
-    WifiFailover exhausted;
-    require(exhausted.poll(0, false) == WifiNetwork::Primary,
-            "exhaustion test starts with primary");
-    exhausted.failAttempt(0);
-    require(exhausted.poll(2000, false) == WifiNetwork::Primary,
-            "exhaustion test reaches primary retry two");
-    exhausted.failAttempt(2000);
-    require(exhausted.poll(7000, false) == WifiNetwork::Primary,
-            "exhaustion test reaches primary retry three");
-    exhausted.failAttempt(7000);
-    require(exhausted.poll(22000, false) == WifiNetwork::Backup,
-            "exhaustion test reaches backup");
-    exhausted.failAttempt(22000);
-    require(exhausted.poll(24000, false) == WifiNetwork::Backup,
-            "exhaustion test reaches backup retry two");
-    exhausted.failAttempt(24000);
-    require(exhausted.poll(29000, false) == WifiNetwork::Backup,
-            "exhaustion test reaches backup retry three");
-    exhausted.failAttempt(29000);
-    require(exhausted.initialProfilesExhausted(),
-            "emergency network fallback waits until both profiles are exhausted");
+    WifiFailover wrapping;
+    const std::uint32_t nearWrap =
+        std::numeric_limits<std::uint32_t>::max() - 5000U;
+    require(wrapping.poll(nearWrap, false) == WifiNetwork::Primary &&
+                !wrapping.poll(nearWrap + 11999U, false).has_value() &&
+                wrapping.poll(nearWrap + 12000U, false) ==
+                    WifiNetwork::Primary,
+            "attempt timeout remains correct across millis counter wrap");
 }
 
 void testPressureConversionAndRange() {
@@ -1352,15 +1269,7 @@ void testLeakAlertBehavior() {
             "flow after a long gap must qualify for a fresh full duration");
 }
 
-void testStartupAndFlowSensorStatus() {
-    require(!otaStartupReady(true, true, true, false),
-            "OTA confirmation waits for one completed monitoring cycle");
-    const bool pressureFault = true;
-    require(pressureFault && otaStartupReady(true, true, true, true),
-            "pressure faults do not block confirmation after a completed cycle");
-    require(!otaStartupReady(true, false, true, true) &&
-                !otaStartupReady(true, true, false, true),
-            "OTA confirmation still requires network and monitor task startup");
+void testFlowSensorStatus() {
     require(flowSensorStatus(false, false) == FlowSensorStatus::Unavailable &&
                 flowSensorStatus(true, false) ==
                     FlowSensorStatus::NotDetected &&
@@ -1406,139 +1315,7 @@ void testSimulatorLeakMidnightAndPulseDeadband() {
                 "minimum pulse width filter rejects synthetic narrow pulses");
 }
 
-void testUpdateStateMachineAndFailureCases() {
-    const TestSignatureVerifier verifier;
-    const auto firmware = bytesFrom("test-firmware-binary");
-    require(sha256Hex(bytesFrom("abc")) ==
-                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-            "SHA-256 implementation matches a known test vector");
-    const auto successManifest = makeManifest(firmware);
 
-    auto success = makeUpdater(verifier, firmware, successManifest);
-    success->tick(0, true, true, true);
-    require(success->state() == UpdateState::Checking,
-            "hourly check begins in checking state");
-    for (std::uint64_t now = 1;
-         now < 20 &&
-         success->state() != UpdateState::InstalledPendingConfirm;
-         ++now) {
-        success->tick(now, true, true, true);
-    }
-    require(success->state() == UpdateState::InstalledPendingConfirm,
-            "verified asset enters pending confirmation");
-    success->tick(19, false, true, true, false);
-    success->tick(20, false, true, true);
-    success->tick(39, false, true, true);
-    require(success->state() == UpdateState::Confirmed,
-            "update confirms after monitoring runs while Wi-Fi is offline");
-
-    auto badHash = makeUpdater(
-        verifier, firmware,
-        makeManifest(firmware, "1.1.0", "esp32-c3-supermini",
-                     "valid-test-signature", std::string(64, '0')));
-    requireFailedUpdateContinuesMonitoring(badHash, true, "bad-hash");
-
-    auto badSignature = makeUpdater(
-        verifier, firmware,
-        makeManifest(firmware, "1.1.0", "esp32-c3-supermini",
-                     "invalid-signature"));
-    requireFailedUpdateContinuesMonitoring(badSignature, true,
-                                           "bad-signature");
-
-    auto wrongBoard = makeUpdater(
-        verifier, firmware,
-        makeManifest(firmware, "1.1.0", "other-board"));
-    requireFailedUpdateContinuesMonitoring(wrongBoard, true, "wrong-board");
-
-    auto olderVersion = makeUpdater(
-        verifier, firmware,
-        makeManifest(firmware, "0.9.0"));
-    requireFailedUpdateContinuesMonitoring(olderVersion, true, "older-version");
-
-    auto sameVersion = makeUpdater(
-        verifier, firmware,
-        makeManifest(firmware, "1.0.0"));
-    requireFailedUpdateContinuesMonitoring(sameVersion, true, "same-version");
-
-    auto interrupted = makeUpdater(verifier, firmware, successManifest, 5);
-    requireFailedUpdateContinuesMonitoring(interrupted, true,
-                                           "interrupted-download");
-
-    auto oversizedManifest = makeManifest(firmware);
-    const std::string declaredSize =
-        "size=" + std::to_string(firmware.size());
-    auto abovePreviousSlotManifest = oversizedManifest;
-    abovePreviousSlotManifest.replace(
-        abovePreviousSlotManifest.find(declaredSize), declaredSize.size(),
-        "size=" + std::to_string(0x1B0000 + 1));
-    auto abovePreviousSlot =
-        makeUpdater(verifier, firmware, abovePreviousSlotManifest);
-    abovePreviousSlot->tick(0, true, true, true);
-    abovePreviousSlot->tick(1, true, true, true);
-    require(abovePreviousSlot->state() == UpdateState::Downloading,
-            "manifest size above the previous slot limit is accepted");
-
-    oversizedManifest.replace(
-        oversizedManifest.find(declaredSize), declaredSize.size(),
-        "size=" + std::to_string(kEsp32C3OtaSlotBytes + 1));
-    auto oversized =
-        makeUpdater(verifier, firmware, oversizedManifest);
-    requireFailedUpdateContinuesMonitoring(oversized, true,
-                                           "oversized-image");
-
-    auto oversizedDownload = firmware;
-    oversizedDownload.push_back(0);
-    auto extraBytes = makeUpdater(verifier, oversizedDownload, successManifest);
-    requireFailedUpdateContinuesMonitoring(extraBytes, true,
-                                           "oversized-download");
-
-    auto failedWrite = makeUpdater(
-        verifier, firmware, successManifest, std::nullopt,
-        SimulatedUpdateFailure::FlashWrite);
-    requireFailedUpdateContinuesMonitoring(failedWrite, true,
-                                           "flash-write-failure");
-
-    auto failedFinalize = makeUpdater(
-        verifier, firmware, successManifest, std::nullopt,
-        SimulatedUpdateFailure::Finalize);
-    requireFailedUpdateContinuesMonitoring(failedFinalize, true,
-                                           "finalize-failure");
-
-    auto offline = makeUpdater(verifier, firmware, successManifest);
-    requireFailedUpdateContinuesMonitoring(offline, false, "wifi-offline");
-    offline->tick(3599, true, true, true);
-    require(offline->state() == UpdateState::Idle,
-            "offline check is not retried before the hourly interval");
-    offline->tick(3610, true, true, true);
-    require(offline->state() == UpdateState::Checking,
-            "update check is rescheduled on the simulated hourly clock");
-
-    auto storageUnavailable = makeUpdater(verifier, firmware, successManifest);
-    for (std::uint64_t now = 0;
-         now < 20 &&
-         storageUnavailable->state() != UpdateState::InstalledPendingConfirm;
-         ++now) {
-        storageUnavailable->tick(now, true, true, true);
-    }
-    storageUnavailable->tick(20, false, false, true);
-    require(storageUnavailable->state() ==
-                UpdateState::InstalledPendingConfirm,
-            "unavailable storage does not reject a valid monitoring startup");
-    storageUnavailable->tick(40, false, false, true);
-    require(storageUnavailable->state() == UpdateState::Confirmed,
-            "update confirms when monitoring runs without storage");
-
-    auto sensorRollback = makeUpdater(verifier, firmware, successManifest);
-    for (std::uint64_t now = 0;
-         now < 20 &&
-         sensorRollback->state() != UpdateState::InstalledPendingConfirm;
-         ++now) {
-        sensorRollback->tick(now, true, true, true);
-    }
-    sensorRollback->tick(20, false, true, false);
-    require(sensorRollback->state() == UpdateState::RolledBack,
-            "failed sensor startup selects simulated rollback");
-}
 }  // namespace
 
 int main() {
@@ -1563,22 +1340,19 @@ int main() {
          testStateImportAndAtomicSafety},
         {"multi-day totals and uptime across restart",
          testMultiDayTotalsAndUptimeAcrossRestart},
-        {"clock formatting and version checking",
-         testClockFormattingAndVersions},
-        {"Wi-Fi fallback ordering and backoff", testWifiFallbackAndBackoff},
+        {"clock formatting", testClockFormatting},
+        {"Wi-Fi fallback rounds and timeouts",
+         testWifiFallbackRoundsAndTimeouts},
         {"pressure conversion and sensor range", testPressureConversionAndRange},
         {"flow pulse-width filtering", testPulseWidthFilter},
         {"settings import and transactional export safety",
          testSettingsImportAndTransactionalWrite},
         {"settings store and hardware interfaces",
          testSettingsStoreAndInterfaces},
-        {"OTA startup cycle and absent flow sensor safety",
-         testStartupAndFlowSensorStatus},
+        {"flow sensor status", testFlowSensorStatus},
         {"leak alert timing and gaps", testLeakAlertBehavior},
         {"simulated leak midnight and pulse deadband",
          testSimulatorLeakMidnightAndPulseDeadband},
-        {"simulated update state machine and failures",
-         testUpdateStateMachineAndFailureCases},
     };
 
     std::size_t passed = 0;
