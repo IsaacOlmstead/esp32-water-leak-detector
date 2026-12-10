@@ -12,6 +12,7 @@ add_library(water_monitor_core
     src/dashboard_assets.cpp
     src/flow_monitor.cpp
     src/leak_detector.cpp
+    src/ntfy_notification.cpp
     src/pressure_sensor.cpp
     src/pulse_width_filter.cpp
     src/sd_csv_api.cpp

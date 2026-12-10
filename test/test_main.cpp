@@ -6,6 +6,7 @@
 #include "flow_sensor_status.h"
 #include "hardware_interfaces.h"
 #include "leak_detector.h"
+#include "ntfy_notification.h"
 #include "pressure_sensor.h"
 #include "pulse_width_filter.h"
 #include "sd_csv_api.h"
@@ -1305,6 +1306,26 @@ void testLeakAlertBehavior() {
             "flow after a long gap must qualify for a fresh full duration");
 }
 
+void testNtfyNotificationRequest() {
+    require(validNtfyTopic("mock-topic_42"),
+            "ntfy accepts a valid topic name");
+    require(!validNtfyTopic("topic/with/path") &&
+                !validNtfyTopic(std::string(65, 'a')),
+            "ntfy rejects unsafe or oversized topic names");
+
+    const auto request = ntfyNotificationForLeakEvent(
+        "mock-topic_42", LeakEvent::Started);
+    require(request.has_value() &&
+                request->url == "https://ntfy.sh/mock-topic_42" &&
+                request->title == "Barn water leak alert" &&
+                request->body.find("sustained-flow threshold") !=
+                    std::string::npos,
+            "leak start creates the expected ntfy HTTPS notification");
+    require(!ntfyNotificationForLeakEvent("mock-topic_42", LeakEvent::Ended)
+                 .has_value(),
+            "alert clear does not create an ntfy notification");
+}
+
 void testFlowSensorStatus() {
     require(flowSensorStatus(false, false) == FlowSensorStatus::Unavailable &&
                 flowSensorStatus(true, false) ==
@@ -1321,10 +1342,15 @@ void testSimulatorLeakMidnightAndPulseDeadband() {
     config.durationSeconds = 4 * 3600;
     config.startTimeUtc = parseIso8601Utc("2026-11-30T23:00:00Z");
     config.constantFlowLitersPerMinute = 0.63;
+    config.ntfyTopic = "simulator-topic";
     config.outputDirectory = directory.path();
     const SimulationResult result = runSimulation(config);
     require(result.leakAlertCount == 1,
             "steady trickle alerts after its configured duration");
+    require(result.ntfyNotifications.size() == 1 &&
+                result.ntfyNotifications.front().url ==
+                    "https://ntfy.sh/simulator-topic",
+            "numeric flow simulation emits one ntfy request at leak start");
     const std::string decemberCsv =
         readFile(directory.path() / "water_2026-12-01.csv");
     require(decemberCsv.find(",start\n") != std::string::npos,
@@ -1387,6 +1413,7 @@ int main() {
          testSettingsStoreAndInterfaces},
         {"flow sensor status", testFlowSensorStatus},
         {"leak alert timing and gaps", testLeakAlertBehavior},
+        {"ntfy notification request", testNtfyNotificationRequest},
         {"simulated leak midnight and pulse deadband",
          testSimulatorLeakMidnightAndPulseDeadband},
     };

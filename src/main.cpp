@@ -5,13 +5,16 @@
 
 #include <Arduino.h>
 #include <ESPmDNS.h>
+#include <HTTPClient.h>
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <esp_system.h>
 #include <errno.h>
 #include <lwip/sockets.h>
@@ -23,6 +26,8 @@
 #include "flow_sensor_status.h"
 #include "flow_monitor.h"
 #include "leak_detector.h"
+#include "ntfy_notification.h"
+#include "ntfy_root_ca.h"
 #include "pressure_sensor.h"
 #include "sd_csv_api.h"
 #include "wifi_failover.h"
@@ -51,6 +56,10 @@
 
 #ifndef WATER_STORAGE_API_TOKEN
 #define WATER_STORAGE_API_TOKEN ""
+#endif
+
+#ifndef WATER_NTFY_TOPIC
+#define WATER_NTFY_TOPIC ""
 #endif
 
 namespace {
@@ -164,6 +173,7 @@ std::atomic<std::uint8_t> lastDisconnectReason{0};
 RuntimeStatus runtimeStatus;
 MonitorContext monitorContext;
 QueueHandle_t storageQueue = nullptr;
+QueueHandle_t ntfyQueue = nullptr;
 SemaphoreHandle_t sdAccessMutex = nullptr;
 portMUX_TYPE runtimeStatusMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -400,6 +410,11 @@ void monitorTask(void*) {
             measurement.leakEvent = "start";
             leakAlertActive = true;
             Serial.println("Leak alert started");
+            if (ntfyQueue == nullptr ||
+                xQueueSend(ntfyQueue, &leakEvent, 0) != pdTRUE) {
+                Serial.println(
+                    "ntfy: leak alert could not be queued for delivery");
+            }
         } else if (leakEvent == LeakEvent::Ended) {
             measurement.leakEvent = "end";
             leakAlertActive = false;
@@ -488,6 +503,87 @@ void storageTask(void*) {
                         ? measurement.localDate.c_str()
                         : "uptime");
             }
+        }
+    }
+}
+
+bool waitForNtfyReadiness(std::uint32_t timeoutMs) {
+    const std::uint32_t startedAt = millis();
+    constexpr std::time_t kValidClockEpoch = 1700000000;
+    while (millis() - startedAt < timeoutMs) {
+        if (wifiConnected.load(std::memory_order_acquire) &&
+            std::time(nullptr) >= kValidClockEpoch) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    return false;
+}
+
+bool publishNtfyNotification(const NtfyNotification& notification,
+                            int& responseCode) {
+    WiFiClientSecure secureClient;
+    secureClient.setCACert(kNtfyRootCa);
+    secureClient.setHandshakeTimeout(5);
+    secureClient.setTimeout(5000);
+
+    HTTPClient http;
+    http.setConnectTimeout(5000);
+    http.setTimeout(8000);
+    if (!http.begin(secureClient, String(notification.url.c_str()))) {
+        responseCode = -1;
+        return false;
+    }
+    http.addHeader("Content-Type", "text/plain; charset=utf-8");
+    http.addHeader("Title", notification.title.c_str());
+    http.addHeader("Priority", "high");
+    http.addHeader("Tags", "warning,droplet");
+    responseCode = http.POST(notification.body.c_str());
+    http.end();
+    return responseCode >= 200 && responseCode < 300;
+}
+
+void ntfyTask(void*) {
+    for (;;) {
+        LeakEvent event = LeakEvent::None;
+        if (ntfyQueue == nullptr ||
+            xQueueReceive(ntfyQueue, &event, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        const auto notification =
+            ntfyNotificationForLeakEvent(WATER_NTFY_TOPIC, event);
+        if (!notification.has_value()) {
+            continue;
+        }
+        if (!waitForNtfyReadiness(120000)) {
+            Serial.println(
+                "ntfy: network or synchronized clock unavailable; alert not sent");
+            continue;
+        }
+
+        bool published = false;
+        int responseCode = -1;
+        for (std::uint8_t attempt = 0; attempt < 3; ++attempt) {
+            if (!wifiConnected.load(std::memory_order_acquire)) {
+                responseCode = -2;
+            } else {
+                published =
+                    publishNtfyNotification(*notification, responseCode);
+            }
+            if (published || (responseCode > 0 && responseCode < 500)) {
+                break;
+            }
+            if (attempt < 2) {
+                vTaskDelay(pdMS_TO_TICKS(1000U << attempt));
+            }
+        }
+        if (published) {
+            Serial.printf("ntfy: leak notification delivered (HTTP %d)\n",
+                          responseCode);
+        } else {
+            Serial.printf("ntfy: leak notification failed (HTTP %d)\n",
+                          responseCode);
         }
     }
 }
@@ -995,6 +1091,26 @@ void setup() {
     if (!networkStarted) {
         Serial.println("Dashboard network task could not start");
     }
+    if (WATER_NTFY_TOPIC[0] == '\0') {
+        Serial.println("ntfy disabled; configure WATER_NTFY_TOPIC locally");
+    } else if (!validNtfyTopic(WATER_NTFY_TOPIC)) {
+        Serial.println("ntfy disabled; topic must be 1-64 letters, numbers, - or _");
+    } else {
+        ntfyQueue = xQueueCreate(4, sizeof(LeakEvent));
+        const bool ntfyStarted =
+            ntfyQueue != nullptr &&
+            xTaskCreate(ntfyTask, "water-ntfy", 12288, nullptr, 1, nullptr) ==
+                pdPASS;
+        if (!ntfyStarted) {
+            if (ntfyQueue != nullptr) {
+                vQueueDelete(ntfyQueue);
+                ntfyQueue = nullptr;
+            }
+            Serial.println("ntfy notification task could not start");
+        } else {
+            Serial.println("ntfy leak notifications enabled");
+        }
+    }
     const bool monitorStarted =
         xTaskCreate(monitorTask, "water-monitor", 8192, nullptr, 1, nullptr) ==
         pdPASS;
@@ -1160,6 +1276,8 @@ SimulatorConfig parseArguments(int argc, char** argv) {
             config.startTimeUtc = parseIso8601Utc(optionValue(index, argc, argv));
         } else if (option == "--output-dir") {
             config.outputDirectory = optionValue(index, argc, argv);
+        } else if (option == "--ntfy-topic") {
+            config.ntfyTopic = optionValue(index, argc, argv);
         } else if (option == "--state-file") {
             config.stateFile = optionValue(index, argc, argv);
         } else if (option == "--wifi-unavailable") {
@@ -1192,7 +1310,14 @@ int main(int argc, char** argv) {
                   << "Lifetime volume (L): " << result.finalState.totalVolumeLiters
                   << '\n'
                   << "Daily volume (L): " << result.finalState.dailyVolumeLiters
-                  << '\n';
+                  << '\n'
+                  << "Simulated ntfy requests (not sent): "
+                  << result.ntfyNotifications.size() << '\n';
+        for (const auto& notification : result.ntfyNotifications) {
+            std::cout << "  POST " << notification.url << '\n'
+                      << "  Title: " << notification.title << '\n'
+                      << "  Message: " << notification.body << '\n';
+        }
         if (result.dashboardAvailable) {
             std::cout << "Dashboard preview: "
                       << (config.outputDirectory / "index.html").string()

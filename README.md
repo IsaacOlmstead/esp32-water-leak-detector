@@ -163,7 +163,30 @@ table, and alignment gap. Firmware updates must be performed over USB/serial.
    not put real network names or passwords in tracked files. The local header
    is ignored by Git.
 
-2. Generate a storage API token and enter its output as
+2. Configure ntfy leak notifications:
+
+   - Generate a unique topic name locally:
+
+     ```sh
+     openssl rand -hex 16
+     ```
+
+   - Subscribe to that topic name in the ntfy mobile app.
+   - Set the same value as `WATER_NTFY_TOPIC` in the local
+     `include/secrets.h`. Leave it empty to keep notifications disabled.
+   - Keep the topic name out of Git and logs. ntfy.sh topics are not
+     password-protected by default; anyone who learns the topic can read or
+     publish to it.
+
+   The ESP32 publishes over certificate-verified HTTPS after Wi-Fi and system
+   time are available. It sends one notification when the existing leak
+   detector starts an alert; alert clear, pressure faults, and device-offline
+   events do not send notifications. The configured leak threshold and
+   duration are unchanged. Delivery waits up to two minutes for network and
+   system time, then makes at most three publish attempts. Failed alerts are
+   logged but are not persisted across a reboot.
+
+3. Generate a storage API token and enter its output as
    `WATER_STORAGE_API_TOKEN` in `include/secrets.h`:
 
    ```sh
@@ -236,6 +259,18 @@ The settings file is `water_settings.txt` in that directory unless
 `--settings-file` is supplied. This is simulated data; it does not exercise
 the SD card or sensors. The supported options are shown in the simulator
 examples above; the current `--help` argument is not functional.
+
+The simulator can verify leak notification generation without contacting
+ntfy.sh or sending a phone notification:
+
+```sh
+./build/water_monitor --constant-flow-lpm 0.63 \
+  --duration-seconds 10800 --sample-seconds 60 \
+  --ntfy-topic simulator-topic --output-dir /tmp/water-ntfy-sim
+```
+
+With the current default leak settings, this produces one simulated ntfy
+request after the sustained-flow duration; the request is printed but not sent.
 
 ## Dashboard and API
 

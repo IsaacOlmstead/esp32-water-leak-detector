@@ -172,6 +172,10 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
             measurement.leakEvent = "start";
             ++result.leakAlertCount;
             leakAlertActive = true;
+            if (const auto notification =
+                    ntfyNotificationForLeakEvent(config.ntfyTopic, leakEvent)) {
+                result.ntfyNotifications.push_back(*notification);
+            }
         } else if (leakEvent == LeakEvent::Ended) {
             measurement.leakEvent = "end";
             ++result.leakAlertEndCount;
