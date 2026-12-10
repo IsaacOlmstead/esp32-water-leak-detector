@@ -48,7 +48,7 @@ hardware verification.
 - Pressure sensor: 150 PSI range, 0.5–4.5 V output, 5 V supply
 - Hall-effect flowmeter
 - SD card module and supported FAT-formatted card
-- Voltage divider for the pressure sensor output: 5.1 kΩ and 10 kΩ resistors
+- Pressure sensor divider: two 10 kΩ resistors and a 100 nF capacitor
 
 The board/module electrical details and pin assignments below are proposals
 from the firmware configuration and still need to be checked against the
@@ -62,7 +62,7 @@ They have **not** been confirmed on a physical board.
 | Signal | ESP32-C3 SuperMini pin |
 | --- | --- |
 | Flowmeter pulse | GPIO10 (divider junction) |
-| Pressure ADC | GPIO0 |
+| Pressure ADC | A1 / GPIO1 |
 | SD SCK | GPIO4 |
 | SD MISO | GPIO5 |
 | SD MOSI | GPIO6 |
@@ -71,25 +71,26 @@ They have **not** been confirmed on a physical board.
 ### Pressure sensor and divider
 
 Power the pressure sensor from its specified 5 V supply and connect its ground
-to ESP32 ground. Do not connect its 0.5–4.5 V output directly to GPIO0. Use the
-proposed divider below, with the 5.1 kΩ resistor on the sensor side and the
-10 kΩ resistor from the ADC node to ground:
+to ESP32 ground. Do not connect its 0.5–4.5 V output directly to A1 / GPIO1.
+Use the verified 10 kΩ/10 kΩ divider and 100 nF filter capacitor:
 
 ```text
-Sensor OUT (0.5–4.5 V) --[ 5.1 kΩ ]--+-- GPIO0 / ADC
-                                      |
-                                   [ 10 kΩ ]
-                                      |
-Sensor GND --------------------------+-- ESP32 GND
+Sensor OUT (0.5–4.5 V) --[ 10 kΩ ]--+-- A1 / GPIO1 / ADC
+                                     |
+                           +---------+---------+
+                           |                   |
+                        [ 10 kΩ ]           [ 100 nF ]
+                           |                   |
+Sensor GND ----------------+-------------------+-- ESP32 GND
 ```
 
-The firmware's nominal divider correction is **2.0**. The proposed 5.1 kΩ
-and 10 kΩ resistors calculate to a divider ratio of
-`(5.1 kΩ + 10 kΩ) / 10 kΩ = 1.51`, so the proposed values do not match that
-nominal correction. For those resaistors, expected ADC-node voltages are about
-**0.33 V** at a 0.5 V sensor output and **2.98 V** at a 4.5 V output. These
-are calculated values, not measured readings. Measure the actual divider and
-resolve the mismatch before relying on pressure readings.
+With equal 10 kΩ resistors, the divider ratio is **2.0**, matching the
+firmware's nominal correction. The ADC node is half the sensor output:
+approximately **0.25 V** at 0.5 V sensor output and **2.25 V** at 4.5 V.
+The installed 100 nF capacitor filters the ADC node to ground. Firmware uses
+raw ADC average **345** (the measured **251.8 mV** ADC node) as its
+zero-pressure reference and preserves the sensor's 0.5–4.5 V span for the
+150 PSI scale.
 
 **ESP32-C3 GPIO pins are 3.3 V only.** Never apply 5 V to an ESP32 pin.
 
@@ -228,8 +229,9 @@ flowmeter calibration. The simulator accepts settings such as
 `--timezone-offset-minutes`, `--minimum-pulse-width-us`,
 `--leak-min-flow-lpm`, `--leak-continuous-hours`, and
 `--leak-max-gap-minutes`.
-It writes daily CSV files and preview assets (`status.json`, 24-hour and
-14-day history JSON, `index.html`, and `chart.js`) in the output directory.
+It writes daily CSV files and preview assets (`status.json`, one-hour,
+24-hour, and 14-day history JSON, `index.html`, and `chart.js`) in the output
+directory.
 The settings file is `water_settings.txt` in that directory unless
 `--settings-file` is supplied. This is simulated data; it does not exercise
 the SD card or sensors. The supported options are shown in the simulator
@@ -247,8 +249,14 @@ Public GET routes:
 - `/chart.js` — locally compiled chart renderer.
 - `/api/status` — current flow, pressure, leak, Wi-Fi profile status, SD, and
   storage status.
-- `/api/history?range=24h` or `/api/history?range=14d` — aggregate history
-  (5-minute buckets for 24 hours and hourly buckets for 14 days).
+- `/api/history?range=1h`, `/api/history?range=24h`, or
+  `/api/history?range=14d` — aggregate history (1-minute buckets for one hour,
+  5-minute buckets for 24 hours, and hourly buckets for 14 days).
+
+The dashboard refresh interval can be selected as 2 or 4 seconds; it defaults
+to 2 seconds. The firmware samples every 2 seconds so new sensor readings are
+available at the faster setting. Dashboard measurements are displayed to a
+maximum of three decimal places.
 
 Routes that require the `X-Storage-Token` request header:
 
@@ -333,7 +341,7 @@ minimum pulse width (0 microseconds, so filtering is disabled by default).
 Choose these only after measuring the actual flowmeter signal and comparing
 flow totals to a known volume.
 
-The device samples every 10 seconds by default. Daily CSV logs are written to
+The firmware samples every 2 seconds. Daily CSV logs are written to
 the SD card; before network time is available, the firmware uses an uptime
 log name. If the SD card is unavailable or logging falls behind, monitoring
 continues but some samples may not be logged.
@@ -352,7 +360,7 @@ continues but some samples may not be logged.
   unterminated final record; this does not restore the partial record. The SD
   module was not connected during recent testing, so logging, this handling,
   and CSV import/export have not been hardware-verified. The writer has a
-  12-sample queue (about two minutes at the default sampling interval). If it
+  12-sample queue (about 24 seconds at the 2-second sampling interval). If it
   fills during a storage problem, samples can be dropped while water monitoring
   continues.
 - Monitor state is saved periodically, not after every measurement, so a

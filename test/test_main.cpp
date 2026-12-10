@@ -305,7 +305,10 @@ void testDashboardDataApiAndPrivacy() {
                 statusJson.find("wifi") == std::string::npos,
             "status API exposes required public monitor state");
     const std::string history24 = api.historyJson("24h");
+    const std::string history1h = api.historyJson("1h");
     const std::string history14 = api.historyJson("14d");
+    require(countOccurrences(history1h, "\"flow_lpm\"") == 60,
+            "1-hour history contains 1-minute buckets");
     require(countOccurrences(history24, "\"flow_lpm\"") == 288,
             "24-hour history contains 5-minute buckets");
     require(countOccurrences(history14, "\"flow_lpm\"") == 336,
@@ -329,6 +332,9 @@ void testDashboardDataApiAndPrivacy() {
     require(countOccurrences(emptyApi.historyJson("24h"), "\"flow_lpm\"") ==
                 288,
             "empty SD directory returns bounded zero-filled history");
+    require(countOccurrences(emptyApi.historyJson("1h"), "\"flow_lpm\"") ==
+                60,
+            "empty SD directory returns bounded 1-hour history");
     DashboardStatus clockUnavailable = status;
     clockUnavailable.lastUpdated.clear();
     require(DashboardApi(emptyDirectory, clockUnavailable)
@@ -361,6 +367,7 @@ void testDashboardDataApiAndPrivacy() {
     const std::vector<DashboardRequest> requests = {
         {"GET", "/api/status", ""},
         {"GET", "/api/history", "range=24h"},
+        {"GET", "/api/history", "range=1h"},
         {"GET", "/api/history", "range=14d"},
         {"GET", "/api/day", "date=2026-12-01"},
         {"GET", "/api/day", "date=invalid"},
@@ -386,13 +393,22 @@ void testDashboardDataApiAndPrivacy() {
         R"regex(ssid|password|passwd|secret|api[_-]?key|private[_-]?key)regex",
         std::regex_constants::icase);
     require(!std::regex_search(dashboardHtml, privateUiTerms) &&
-                dashboardHtml.find("NETWORK") != std::string::npos,
-            "dashboard shows safe network status without credentials");
+                dashboardHtml.find("NETWORK") != std::string::npos &&
+                dashboardHtml.find("value=\"2000\" selected>2 seconds") !=
+                    std::string::npos &&
+                dashboardHtml.find("value=\"4000\">4 seconds") !=
+                    std::string::npos &&
+                dashboardHtml.find("toFixed(3)") != std::string::npos &&
+                dashboardHtml.find("value=\"1h\">Last hour") !=
+                    std::string::npos,
+            "dashboard defaults to 2-second refresh and formats readings to 3 decimals");
     require(api.handle({"POST", "/api/status", ""}).statusCode == 405,
             "dashboard API rejects non-GET methods");
     require(api.handle({"GET", "/api/history", "range=24h&admin=true"})
                 .statusCode == 400,
             "history rejects extra parameters");
+    require(api.handle({"GET", "/api/history", "range=1h"}).statusCode == 200,
+            "dashboard API serves last-hour flow history");
     require(api.handle({"GET", "/", ""}).body.find("Barn water monitor") !=
                 std::string::npos,
             "dashboard UI is served at the root route");
@@ -504,6 +520,7 @@ void testCsvAndOfflineSimulation() {
     const TemporaryDirectory directory("csv");
     SimulatorConfig config;
     config.settings.pulsesPerLiter = 100.0;
+    config.settings.sampleIntervalSeconds = 10;
     config.durationSeconds = 20;
     config.startTimeUtc = parseIso8601Utc("2026-11-30T12:00:00Z");
     config.outputDirectory = directory.path();
@@ -519,6 +536,8 @@ void testCsvAndOfflineSimulation() {
             "CSV records offline Wi-Fi");
     require(csv.find("2026-11-30T12:00:10+00:00") != std::string::npos,
             "CSV records ISO 8601 timestamp");
+    require(std::filesystem::exists(directory.path() / "history-1h.json"),
+            "simulator exports a last-hour history preview");
 
     config.durationSeconds = 30;
     config.startTimeUtc = parseIso8601Utc("2026-11-30T23:59:40Z");
@@ -882,6 +901,10 @@ void testSdCsvHistoryImportExportRoutes() {
                 history.find("\"date\":\"2026-12-01\",\"volume_l\":0.5") !=
                     std::string::npos,
             "SD history route returns bounded buckets and daily totals");
+    require(countOccurrences(
+                api.historyJson("1h", "2026-12-01T12:00:10+00:00"),
+                "\"flow_lpm\"") == 60,
+            "SD history route returns 60 one-minute buckets for the last hour");
     const std::string day = api.dayJson("2026-12-01");
     require(day.find("\"flow_lpm\":1.25") != std::string::npos &&
                 day.find("\"truncated\":false") != std::string::npos,
@@ -1095,23 +1118,36 @@ void testWifiFallbackRoundsAndTimeouts() {
 }
 
 void testPressureConversionAndRange() {
-    const PressureReading low = pressureFromAdcMilliVolts(250);
-    require(low.valid, "pressure at the low sensor range is accepted");
-    requireNear(low.pressurePsi, 0.0, 0.1,
-                "low sensor voltage maps to approximately zero PSI");
+    const PressureReading zero = pressureFromAdcRawCounts(345.0);
+    require(zero.valid, "ambient raw ADC calibration point is valid");
+    requireNear(zero.pressurePsi, 0.0, 1e-12,
+                "ambient raw ADC calibration point maps exactly to zero PSI");
 
-    const PressureReading midpoint = pressureFromAdcMilliVolts(1250);
+    const PressureReading fractional = pressureFromAdcRawCounts(345.125);
+    require(fractional.valid && fractional.pressurePsi > 0.0 &&
+                fractional.pressurePsi < 0.01,
+            "fractional averaged ADC counts are preserved in pressure");
+
+    const PressureReading midpoint = pressureFromAdcRawCounts(1715.12);
     require(midpoint.valid, "mid-range pressure voltage is accepted");
     requireNear(midpoint.pressurePsi, 75.0, 0.1,
                 "midpoint sensor voltage maps to 75 PSI");
 
-    const PressureReading high = pressureFromAdcMilliVolts(2250);
+    const PressureReading high = pressureFromAdcRawCounts(3085.24);
     require(high.valid, "pressure at the high sensor range is accepted");
     requireNear(high.pressurePsi, 150.0, 0.1,
                 "high sensor voltage maps to 150 PSI");
-    require(!pressureFromAdcMilliVolts(249).valid,
-            "voltage below the expected sensor range is a fault");
-    require(!pressureFromAdcMilliVolts(2251).valid,
+    const PressureReading belowZeroWithinTolerance =
+        pressureFromAdcRawCounts(343.0);
+    require(belowZeroWithinTolerance.valid,
+            "two counts below zero reference remain a valid zero reading");
+    requireNear(belowZeroWithinTolerance.pressurePsi, 0.0, 1e-12,
+                "readings within zero tolerance clamp to 0 PSI");
+    require(pressureFromAdcRawCounts(344.0).valid,
+            "one count below zero reference remains valid");
+    require(!pressureFromAdcRawCounts(342.99).valid,
+            "raw ADC count below zero tolerance is a fault");
+    require(!pressureFromAdcRawCounts(3086.0).valid,
             "voltage above the expected sensor range is a fault");
 }
 

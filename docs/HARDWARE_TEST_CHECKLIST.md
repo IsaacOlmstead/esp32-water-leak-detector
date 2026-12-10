@@ -27,13 +27,12 @@ defective.
 - [ ] PASS  [ ] FAIL — Confirm the flowmeter pulse polarity and measure its
   output voltage before connecting it to GPIO10.
 - [ ] PASS  [ ] FAIL — Verify the pressure sensor supply and output range.
-  Measure the 5.1 kΩ/10 kΩ divider values and calculate its output ratio
-  (about 1.51:1). Compare it with the firmware's nominal 2.0 correction and
-  resolve the mismatch before relying on pressure readings.
+  Confirm the two 10 kΩ divider resistors, the 100 nF capacitor from A1/GPIO1
+  to ground, and the firmware's nominal 2.0 correction.
 - [ ] PASS  [ ] FAIL — With the sensor connected to the divider but not to the
   ESP32 ADC, use a multimeter to confirm the divider output stays within the
   ADC-safe voltage range across the sensor's expected range. Never connect
-  the sensor's 4.5 V output directly to GPIO0.
+  the sensor's 4.5 V output directly to A1 / GPIO1.
 - [ ] PASS  [ ] FAIL — Confirm the SD module's supply and logic-level
   requirements, SPI pin labels (SCK GPIO4, MISO GPIO5, MOSI GPIO6, CS GPIO7),
   common ground, and a supported FAT-formatted card. Do not permit automatic

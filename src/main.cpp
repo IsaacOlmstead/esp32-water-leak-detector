@@ -60,6 +60,7 @@ struct RuntimeStatus {
     double lifetimeLiters = 0.0;
     bool leakAlert = false;
     double pressurePsi = 0.0;
+    double pressureRawAdc = 0.0;
     bool pressureSampled = false;
     bool pressureValid = false;
     std::uint64_t uptimeSeconds = 0;
@@ -307,6 +308,7 @@ void updateRuntimeStatus(const Measurement& measurement, bool leakAlertActive,
     runtimeStatus.lifetimeLiters = measurement.totalVolumeLiters;
     runtimeStatus.leakAlert = leakAlertActive;
     runtimeStatus.pressurePsi = pressure.pressurePsi;
+    runtimeStatus.pressureRawAdc = pressure.rawAdcCounts;
     runtimeStatus.pressureSampled = true;
     runtimeStatus.pressureValid = pressure.valid;
     runtimeStatus.uptimeSeconds = measurement.uptimeSeconds;
@@ -321,14 +323,26 @@ void updateRuntimeStatus(const Measurement& measurement, bool leakAlertActive,
 }
 
 PressureReading samplePressureSensor() {
+    std::uint64_t totalRawAdc = 0;
     std::uint64_t totalMilliVolts = 0;
     for (std::uint8_t sample = 0;
          sample < PressureConfig::kSamplesPerReading; ++sample) {
+        totalRawAdc += analogReadRaw(HardwarePins::kPressureAdcPin);
         totalMilliVolts += analogReadMilliVolts(HardwarePins::kPressureAdcPin);
     }
-    const auto averageMilliVolts = static_cast<std::uint32_t>(
-        totalMilliVolts / PressureConfig::kSamplesPerReading);
-    return pressureFromAdcMilliVolts(averageMilliVolts);
+    const double averageRawAdc =
+        static_cast<double>(totalRawAdc) / PressureConfig::kSamplesPerReading;
+    const double averageMilliVolts =
+        static_cast<double>(totalMilliVolts) / PressureConfig::kSamplesPerReading;
+    const PressureReading reading =
+        pressureFromAdcRawCounts(averageRawAdc);
+    Serial.printf(
+        "Pressure ADC GPIO%d: raw_avg=%.9f/4095 adc_avg=%.9fmV "
+        "sensor=%.9fV pressure=%.12fPSI valid=%s\n",
+        HardwarePins::kPressureAdcPin,
+        averageRawAdc, averageMilliVolts, reading.sensorVoltage,
+        reading.pressurePsi, reading.valid ? "yes" : "no");
+    return reading;
 }
 
 void monitorTask(void*) {
@@ -359,7 +373,7 @@ void monitorTask(void*) {
         Measurement measurement = monitor.recordSample(
             pulseCount, settings.sampleIntervalSeconds, utcTimeSeconds,
             uptimeSeconds,
-            WiFi.status() == WL_CONNECTED,
+            wifiConnected.load(std::memory_order_acquire),
             sensorReady.load(std::memory_order_relaxed)
                 ? std::string{}
                 : pulseCounter.lastError());
@@ -502,6 +516,13 @@ void sendBadRequest(const char* message) {
                    String("{\"error\":\"") + message + "\"}");
 }
 
+void disableDashboardCaching() {
+    webServer.sendHeader(
+        "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+    webServer.sendHeader("Pragma", "no-cache");
+    webServer.sendHeader("Expires", "0");
+}
+
 class SdAccessGuard {
 public:
     SdAccessGuard()
@@ -541,17 +562,19 @@ String dashboardStatusJson() {
     const bool degraded = sdLoggingDegraded.load(std::memory_order_relaxed);
     const RuntimeStatus status = currentRuntimeStatus();
     String body = "{\"flow_rate_lpm\":";
-    body += String(status.flowRateLitersPerMinute, 6);
+    body += String(status.flowRateLitersPerMinute, 9);
     body += ",\"today_liters\":";
-    body += String(status.todayLiters, 6);
+    body += String(status.todayLiters, 9);
     body += ",\"lifetime_liters\":";
-    body += String(status.lifetimeLiters, 6);
+    body += String(status.lifetimeLiters, 9);
     body += ",\"leak_alert\":";
     body += status.leakAlert ? "true" : "false";
     body += ",\"pressure_psi\":";
     body += status.pressureSampled && status.pressureValid
-                ? String(status.pressurePsi, 2)
+                ? String(status.pressurePsi, 9)
                 : "null";
+    body += ",\"pressure_adc_raw\":";
+    body += status.pressureSampled ? String(status.pressureRawAdc, 3) : "null";
     body += ",\"pressure_status\":\"";
     body += !status.pressureSampled
                 ? "initializing"
@@ -602,19 +625,24 @@ void setupDashboardRoutes() {
     const char* requestHeaders[] = {"X-Storage-Token"};
     webServer.collectHeaders(requestHeaders, 1);
     webServer.on("/", HTTP_GET, [] {
+        disableDashboardCaching();
         webServer.send(200, "text/html; charset=utf-8", dashboardIndexHtml());
     });
     webServer.on("/chart.js", HTTP_GET, [] {
+        disableDashboardCaching();
         webServer.send(200, "application/javascript; charset=utf-8",
                        dashboardChartJs());
     });
     webServer.on("/api/status", HTTP_GET, [] {
+        disableDashboardCaching();
         webServer.send(200, "application/json", dashboardStatusJson());
     });
     webServer.on("/api/history", HTTP_GET, [] {
+        disableDashboardCaching();
         if (webServer.args() != 1 || webServer.argName(0) != "range" ||
-            (webServer.arg(0) != "24h" && webServer.arg(0) != "14d")) {
-            sendBadRequest("range must be 24h or 14d");
+            (webServer.arg(0) != "1h" && webServer.arg(0) != "24h" &&
+             webServer.arg(0) != "14d")) {
+            sendBadRequest("range must be 1h, 24h, or 14d");
             return;
         }
         if (!sdMounted.load(std::memory_order_relaxed)) {
@@ -791,6 +819,7 @@ bool startDashboardAccessPoint() {
 
 void startWifiAttempt(WifiNetwork target, WifiFailover& failover) {
     currentWifiNetwork.store(target, std::memory_order_relaxed);
+    wifiConnected.store(false, std::memory_order_release);
     wifiAttemptFailed.store(false, std::memory_order_release);
     lastDisconnectReason.store(0, std::memory_order_relaxed);
     const char* ssid = target == WifiNetwork::Primary
@@ -821,6 +850,7 @@ void startWifiAttempt(WifiNetwork target, WifiFailover& failover) {
 
 void networkTask(void*) {
     WiFi.persistent(false);
+    // The application failover loop reconnects and chooses primary/backup profiles.
     WiFi.setAutoReconnect(false);
     WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
         if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
@@ -829,13 +859,17 @@ void networkTask(void*) {
             Serial.printf("Wi-Fi: associated with %s profile\n",
                           target == WifiNetwork::Primary ? "primary" : "backup");
         } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+            wifiConnected.store(true, std::memory_order_release);
             wifiAttemptFailed.store(false, std::memory_order_release);
             Serial.print("Wi-Fi: got IP ");
             Serial.println(IPAddress(info.got_ip.ip_info.ip.addr));
         } else if (event == ARDUINO_EVENT_WIFI_STA_LOST_IP) {
+            wifiConnected.store(false, std::memory_order_release);
+            wifiAttemptFailed.store(true, std::memory_order_release);
             Serial.println("Wi-Fi: lost IP");
         } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
             const auto reason = info.wifi_sta_disconnected.reason;
+            wifiConnected.store(false, std::memory_order_release);
             lastDisconnectReason.store(reason, std::memory_order_relaxed);
             wifiAttemptFailed.store(true, std::memory_order_release);
             Serial.printf("Wi-Fi: disconnected, reason=%u\n",
@@ -857,7 +891,8 @@ void networkTask(void*) {
     bool accessPointFallback = false;
     bool timeSyncStarted = false;
     for (;;) {
-        const bool connected = WiFi.status() == WL_CONNECTED;
+        const bool connected =
+            wifiConnected.load(std::memory_order_acquire);
         const std::uint32_t now = millis();
         if (connected && accessPointFallback) {
             WiFi.softAPdisconnect(false);
@@ -865,6 +900,10 @@ void networkTask(void*) {
             accessPointFallback = false;
             accessPointFallbackAttempted = false;
             Serial.println("Wi-Fi: dashboard hotspot stopped after reconnect");
+        }
+        if (!connected && mdnsStarted) {
+            MDNS.end();
+            mdnsStarted = false;
         }
         if (!connected && !accessPointFallbackAttempted &&
             failover.initialProfilesExhausted()) {
@@ -899,11 +938,11 @@ void networkTask(void*) {
         }
 
         webServer.handleClient();
-        if (WiFi.status() == WL_CONNECTED && !timeSyncStarted) {
+        if (wifiConnected.load(std::memory_order_acquire) && !timeSyncStarted) {
             configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
             timeSyncStarted = true;
         }
-        if (WiFi.status() == WL_CONNECTED && !mdnsStarted) {
+        if (wifiConnected.load(std::memory_order_acquire) && !mdnsStarted) {
             if (MDNS.begin(WATER_MDNS_HOSTNAME)) {
                 MDNS.addService("http", "tcp", 80);
                 Serial.print("Dashboard IP: ");
@@ -916,8 +955,9 @@ void networkTask(void*) {
                 Serial.println("UNVERIFIED: mDNS startup failed");
             }
         }
-        wifiStatus.store(failover.status(WiFi.status() == WL_CONNECTED),
-                         std::memory_order_relaxed);
+        wifiStatus.store(
+            failover.status(wifiConnected.load(std::memory_order_acquire)),
+            std::memory_order_relaxed);
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
@@ -926,7 +966,8 @@ void networkTask(void*) {
 void setup() {
     Serial.begin(115200);
     Serial.println("ESP32-C3 water monitor starting (hardware UNVERIFIED)");
-    pinMode(HardwarePins::kPressureAdcPin, INPUT);
+    analogReadResolution(12);
+    analogSetPinAttenuation(HardwarePins::kPressureAdcPin, ADC_11db);
     try {
         monitorContext.settings =
             esp32SettingsStore().load(monitorContext.settings);
@@ -934,6 +975,9 @@ void setup() {
         Serial.print("Stored settings unavailable; using defaults: ");
         Serial.println(error.what());
     }
+    // Keep the live sampling cadence fixed even if NVS has an older value.
+    monitorContext.settings.sampleIntervalSeconds =
+        MonitorConfig::kSampleIntervalSeconds;
     monitorContext.settings.validate();
     monitorContext.initialState = loadPersistedState();
     PulseCounter& pulseCounter = esp32PulseCounter();

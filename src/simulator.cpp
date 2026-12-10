@@ -257,6 +257,7 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
                                      result.dashboardStatus);
         const std::pair<const char*, std::string> files[] = {
             {"status.json", dashboard.statusJson()},
+            {"history-1h.json", dashboard.historyJson("1h")},
             {"history.json", dashboard.historyJson("14d")},
             {"history-24h.json", dashboard.historyJson("24h")},
             {"index.html", dashboardIndexHtml()},
