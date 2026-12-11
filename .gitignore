@@ -3,7 +3,6 @@
 .pio/
 /build/
 /sim-data/
-/release-assets/
 __pycache__/
 *.py[cod]
 
@@ -26,8 +25,6 @@ Thumbs.db
 # Local secrets and configuration
 secrets.h
 /include/secrets.h
-/include/ota_trust.h
-/ota-signing-private.pem
 *.pem
 *.key
 *.p12

@@ -1,22 +1,14 @@
 #include "wifi_failover.h"
 
-#include <array>
-
-namespace {
-constexpr std::array<std::uint32_t, 3> kBackoffMillis = {
-    2000, 5000, 15000};
-}
-
 std::optional<WifiNetwork> WifiFailover::poll(std::uint32_t nowMillis,
-                                              bool connected) {
+                                              bool connected,
+                                              bool attemptFailed) {
     if (connected) {
-        if (attemptInFlight_) {
-            active_ = target_;
-        }
+        active_ = target_;
         attemptInFlight_ = false;
         attemptsOnTarget_ = 0;
-        backoffIndex_ = 0;
         wasConnected_ = true;
+        paused_ = false;
         initialProfilesExhausted_ = false;
         return std::nullopt;
     }
@@ -28,20 +20,26 @@ std::optional<WifiNetwork> WifiFailover::poll(std::uint32_t nowMillis,
             active_.reset();
         }
         attemptsOnTarget_ = 0;
-        backoffIndex_ = 0;
-        nextAttemptAt_ = nowMillis + kBackoffMillis[0];
+        paused_ = false;
+        initialProfilesExhausted_ = false;
+    }
+
+    if (paused_) {
+        if (static_cast<std::int32_t>(nowMillis - pauseUntil_) < 0) {
+            return std::nullopt;
+        }
+        paused_ = false;
     }
 
     if (attemptInFlight_) {
-        if (nowMillis - attemptStartedAt_ < kAttemptTimeoutMillis) {
+        if (!attemptFailed && !attemptTimedOut(nowMillis)) {
             return std::nullopt;
         }
         failAttempt(nowMillis);
+        if (paused_) {
+            return std::nullopt;
+        }
     }
-    if (static_cast<std::int32_t>(nowMillis - nextAttemptAt_) < 0) {
-        return std::nullopt;
-    }
-
     attemptInFlight_ = true;
     attemptStartedAt_ = nowMillis;
     ++attemptsOnTarget_;
@@ -53,27 +51,20 @@ void WifiFailover::failAttempt(std::uint32_t nowMillis) {
         return;
     }
     attemptInFlight_ = false;
-
-    std::uint32_t backoff = 0;
     if (attemptsOnTarget_ >= kAttemptsPerNetwork) {
-        if (target_ == WifiNetwork::Backup) {
-            initialProfilesExhausted_ = true;
-        }
-        target_ = otherNetwork(target_);
         attemptsOnTarget_ = 0;
-        backoff = kBackoffMillis.back();
-        backoffIndex_ = 0;
-    } else {
-        const auto index =
-            backoffIndex_ < kBackoffMillis.size()
-                ? backoffIndex_
-                : static_cast<std::uint8_t>(kBackoffMillis.size() - 1);
-        backoff = kBackoffMillis[index];
-        if (backoffIndex_ < kBackoffMillis.size() - 1) {
-            ++backoffIndex_;
+        target_ = otherNetwork(target_);
+        if (target_ == WifiNetwork::Primary) {
+            initialProfilesExhausted_ = true;
+            paused_ = true;
+            pauseUntil_ = nowMillis + kRoundPauseMillis;
         }
     }
-    nextAttemptAt_ = nowMillis + backoff;
+}
+
+bool WifiFailover::attemptTimedOut(std::uint32_t nowMillis) const {
+    return attemptInFlight_ &&
+           nowMillis - attemptStartedAt_ >= kAttemptTimeoutMillis;
 }
 
 bool WifiFailover::initialProfilesExhausted() const {

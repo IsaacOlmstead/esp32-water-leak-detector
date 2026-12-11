@@ -245,8 +245,10 @@ std::string historyResponse(const std::string& range,
                             const std::array<double, 14>& dailyTotals,
                             std::int64_t now,
                             std::int64_t currentDay) {
-    const std::size_t bucketSeconds = range == "24h" ? 300 : 3600;
-    const std::size_t bucketCount = range == "24h" ? 288 : 14 * 24;
+    const std::size_t bucketSeconds =
+        range == "1h" ? 60 : range == "24h" ? 300 : 3600;
+    const std::size_t bucketCount =
+        range == "1h" ? 60 : range == "24h" ? 288 : 14 * 24;
     const std::int64_t rangeSeconds =
         static_cast<std::int64_t>(bucketCount * bucketSeconds);
     const std::int64_t start = now - rangeSeconds;
@@ -292,16 +294,18 @@ bool parseSdCsvRecord(const std::string& line, SdCsvSample& sample) {
 
 std::string SdCsvApi::historyJson(const std::string& range,
                                   const std::string& lastUpdated) {
-    if (range != "24h" && range != "14d") {
-        throw std::invalid_argument("range must be 24h or 14d");
+    if (range != "1h" && range != "24h" && range != "14d") {
+        throw std::invalid_argument("range must be 1h, 24h, or 14d");
     }
     const auto now = parseCsvTimestamp(lastUpdated);
     if (!now) {
         return "{\"range\":" + jsonString(range) +
                ",\"points\":[],\"daily_totals\":[]}";
     }
-    const std::size_t bucketSeconds = range == "24h" ? 300 : 3600;
-    const std::size_t bucketCount = range == "24h" ? 288 : 14 * 24;
+    const std::size_t bucketSeconds =
+        range == "1h" ? 60 : range == "24h" ? 300 : 3600;
+    const std::size_t bucketCount =
+        range == "1h" ? 60 : range == "24h" ? 288 : 14 * 24;
     const std::string currentDate = dateFromTimestamp(lastUpdated);
     const auto currentDateUtc =
         parseIso8601Utc(currentDate + "T00:00:00Z");

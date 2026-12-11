@@ -18,12 +18,16 @@ struct MonitorSettings {
 
 namespace HardwarePins {
 constexpr int kFlowSensorPin = 10;  // UNVERIFIED: GPIO interrupt input.
-constexpr int kPressureAdcPin = 0;  // UNVERIFIED: ADC1 input.
+constexpr int kPressureAdcPin = 1;  // GPIO1 / A1: ADC1 input.
 constexpr int kSdClockPin = 4;      // UNVERIFIED: SPI SCK.
 constexpr int kSdMisoPin = 5;       // UNVERIFIED: SPI MISO.
 constexpr int kSdMosiPin = 6;       // UNVERIFIED: SPI MOSI.
 constexpr int kSdChipSelectPin = 7; // UNVERIFIED: SPI CS.
 }  // namespace HardwarePins
+
+namespace MonitorConfig {
+constexpr std::uint32_t kSampleIntervalSeconds = 2;
+}  // namespace MonitorConfig
 
 namespace PressureConfig {
 // UNVERIFIED: confirm sensor model, divider resistors, wiring, and calibration
@@ -33,4 +37,7 @@ constexpr double kDividerRatio = 2.0;
 constexpr double kMinimumSensorVoltage = 0.5;
 constexpr double kMaximumSensorVoltage = 4.5;
 constexpr double kMaximumPressurePsi = 150.0;
+constexpr double kZeroPressureRawAdcCount = 345.0; // Measured at atmosphere.
+constexpr double kZeroPressureToleranceAdcCounts = 2.0;
+constexpr double kZeroPressureAdcMilliVolts = 251.8; // Measured at A1.
 }  // namespace PressureConfig

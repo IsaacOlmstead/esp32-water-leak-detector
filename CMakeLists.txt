@@ -12,14 +12,13 @@ add_library(water_monitor_core
     src/dashboard_assets.cpp
     src/flow_monitor.cpp
     src/leak_detector.cpp
+    src/ntfy_notification.cpp
     src/pressure_sensor.cpp
     src/pulse_width_filter.cpp
     src/sd_csv_api.cpp
     src/settings_store.cpp
     src/simulator.cpp
     src/state_store.cpp
-    src/update_simulator.cpp
-    src/version.cpp
     src/wifi_failover.cpp
 )
 target_include_directories(water_monitor_core PUBLIC include)

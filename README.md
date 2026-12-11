@@ -12,9 +12,7 @@ testing observed a connection to the configured Wi-Fi network, primary/backup
 Wi-Fi failover (switching can take time), and access to the dashboard over the
 network. These observations do not verify every feature or peripheral. The SD
 module, flowmeter, and pressure sensor were not connected during recent
-testing. A recent OTA attempt failed while resolving GitHub's DNS name, before
-a manifest could be retrieved; no on-device signature verification,
-installation, boot confirmation, or rollback has been demonstrated.
+testing.
 
 **Hardware safety hold:** An ESP32-C3 became excessively hot when inserted
 into the breadboard. The cause has not been established. Do not power the board
@@ -41,13 +39,8 @@ hardware verification.
 - Wi-Fi primary/backup retry logic: connection and failover have been
   observed; switching can take time. NTP and mDNS behavior are not fully
   verified.
-- Signed-release OTA checking, image verification, dual-slot installation,
-  and startup validation are implemented in firmware. The recent hardware
-  attempt stopped at GitHub DNS resolution; successful OTA and recovery remain
-  unverified.
 - The host simulator and CMake test suite exercise monitoring, simulated
-  storage, dashboard, and update logic. They do not prove physical hardware or
-  real OTA/rollback behavior.
+  storage, and dashboard logic. They do not prove physical hardware behavior.
 
 ## Hardware
 
@@ -55,7 +48,7 @@ hardware verification.
 - Pressure sensor: 150 PSI range, 0.5–4.5 V output, 5 V supply
 - Hall-effect flowmeter
 - SD card module and supported FAT-formatted card
-- Voltage divider for the pressure sensor output: 5.1 kΩ and 10 kΩ resistors
+- Pressure sensor divider: two 10 kΩ resistors and a 100 nF capacitor
 
 The board/module electrical details and pin assignments below are proposals
 from the firmware configuration and still need to be checked against the
@@ -69,7 +62,7 @@ They have **not** been confirmed on a physical board.
 | Signal | ESP32-C3 SuperMini pin |
 | --- | --- |
 | Flowmeter pulse | GPIO10 (divider junction) |
-| Pressure ADC | GPIO0 |
+| Pressure ADC | A1 / GPIO1 |
 | SD SCK | GPIO4 |
 | SD MISO | GPIO5 |
 | SD MOSI | GPIO6 |
@@ -78,25 +71,26 @@ They have **not** been confirmed on a physical board.
 ### Pressure sensor and divider
 
 Power the pressure sensor from its specified 5 V supply and connect its ground
-to ESP32 ground. Do not connect its 0.5–4.5 V output directly to GPIO0. Use the
-proposed divider below, with the 5.1 kΩ resistor on the sensor side and the
-10 kΩ resistor from the ADC node to ground:
+to ESP32 ground. Do not connect its 0.5–4.5 V output directly to A1 / GPIO1.
+Use the verified 10 kΩ/10 kΩ divider and 100 nF filter capacitor:
 
 ```text
-Sensor OUT (0.5–4.5 V) --[ 5.1 kΩ ]--+-- GPIO0 / ADC
-                                      |
-                                   [ 10 kΩ ]
-                                      |
-Sensor GND --------------------------+-- ESP32 GND
+Sensor OUT (0.5–4.5 V) --[ 10 kΩ ]--+-- A1 / GPIO1 / ADC
+                                     |
+                           +---------+---------+
+                           |                   |
+                        [ 10 kΩ ]           [ 100 nF ]
+                           |                   |
+Sensor GND ----------------+-------------------+-- ESP32 GND
 ```
 
-The firmware's nominal divider correction is **2.0**. The proposed 5.1 kΩ
-and 10 kΩ resistors calculate to a divider ratio of
-`(5.1 kΩ + 10 kΩ) / 10 kΩ = 1.51`, so the proposed values do not match that
-nominal correction. For those resaistors, expected ADC-node voltages are about
-**0.33 V** at a 0.5 V sensor output and **2.98 V** at a 4.5 V output. These
-are calculated values, not measured readings. Measure the actual divider and
-resolve the mismatch before relying on pressure readings.
+With equal 10 kΩ resistors, the divider ratio is **2.0**, matching the
+firmware's nominal correction. The ADC node is half the sensor output:
+approximately **0.25 V** at 0.5 V sensor output and **2.25 V** at 4.5 V.
+The installed 100 nF capacitor filters the ADC node to ground. Firmware uses
+raw ADC average **345** (the measured **251.8 mV** ADC node) as its
+zero-pressure reference and preserves the sensor's 0.5–4.5 V span for the
+150 PSI scale.
 
 **ESP32-C3 GPIO pins are 3.3 V only.** Never apply 5 V to an ESP32 pin.
 
@@ -150,13 +144,11 @@ NVS, and measurement logs use the removable SD card.
 | Partition | Type | Offset | Size |
 | --- | --- | ---: | ---: |
 | NVS | data/nvs | `0x9000` | `0x5000` |
-| OTA metadata | data/ota | `0xE000` | `0x2000` |
-| OTA slot 0 | app/ota_0 | `0x10000` | `0x1F0000` (2,031,616 bytes) |
-| OTA slot 1 | app/ota_1 | `0x200000` | `0x1F0000` (2,031,616 bytes) |
+| Firmware | app/factory | `0x10000` | `0x3E0000` (4,063,232 bytes) |
 | Core dump | data/coredump | `0x3F0000` | `0x10000` |
 
 The reserved range from `0x0` to `0x9000` contains the bootloader, partition
-table, and alignment gap. Each OTA image must fit in one `0x1F0000` slot.
+table, and alignment gap. Firmware updates must be performed over USB/serial.
 
 ## Fresh clone setup
 
@@ -171,7 +163,30 @@ table, and alignment gap. Each OTA image must fit in one `0x1F0000` slot.
    not put real network names or passwords in tracked files. The local header
    is ignored by Git.
 
-2. Generate a storage API token and enter its output as
+2. Configure ntfy leak notifications:
+
+   - Generate a unique topic name locally:
+
+     ```sh
+     openssl rand -hex 16
+     ```
+
+   - Subscribe to that topic name in the ntfy mobile app.
+   - Set the same value as `WATER_NTFY_TOPIC` in the local
+     `include/secrets.h`. Leave it empty to keep notifications disabled.
+   - Keep the topic name out of Git and logs. ntfy.sh topics are not
+     password-protected by default; anyone who learns the topic can read or
+     publish to it.
+
+   The ESP32 publishes over certificate-verified HTTPS after Wi-Fi and system
+   time are available. It sends one notification when the existing leak
+   detector starts an alert; alert clear, pressure faults, and device-offline
+   events do not send notifications. The configured leak threshold and
+   duration are unchanged. Delivery waits up to two minutes for network and
+   system time, then makes at most three publish attempts. Failed alerts are
+   logged but are not persisted across a reboot.
+
+3. Generate a storage API token and enter its output as
    `WATER_STORAGE_API_TOKEN` in `include/secrets.h`:
 
    ```sh
@@ -181,29 +196,6 @@ table, and alignment gap. Each OTA image must fit in one `0x1F0000` slot.
    Keep the generated value private. It is sent over plain HTTP, so it only
    reduces casual access on a trusted local network; it is not a substitute
    for encrypted transport.
-
-3. OTA releases use the project's existing ECDSA P-256 keypair. Keep the
-   matching private key at
-   `~/.config/water-monitor-keys/ota-signing-private.pem`, outside the
-   repository, and do not commit or replace it casually. A replacement key
-   requires updating the trusted public key and firmware on devices before
-   using it to sign releases:
-
-   ```sh
-   mkdir -p "$HOME/.config/water-monitor-keys"
-   chmod 700 "$HOME/.config/water-monitor-keys"
-   cp include/ota_trust.example.h include/ota_trust.h
-   ```
-
-   The tracked `include/ota_trust.example.h` contains the release public key
-   and configured manifest URL. Copy it to the ignored `include/ota_trust.h`
-   only when you need a local override, and keep the public key, manifest URL,
-   and HTTPS root CA consistent with the release host. The private key stays
-   outside the repository.
-
-   The workflow checks that the signing private key matches the tracked
-   release public key before publishing. Never rotate only one side of this
-   keypair; existing devices trust the public key compiled into their firmware.
 
 ## Build, test, and USB upload
 
@@ -216,9 +208,9 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-The latest recorded CMake test run passed all 22 tests. These are host tests,
-not hardware tests. `pio test -e native` currently fails to link with
-unresolved project symbols, so no PlatformIO native test cases run.
+The CMake native test executable passes; these are host tests, not hardware
+tests. `pio test -e native` builds but currently reports zero test cases, so
+use the CMake commands above to run the native test suite.
 
 Build the ESP32-C3 firmware:
 
@@ -260,12 +252,25 @@ flowmeter calibration. The simulator accepts settings such as
 `--timezone-offset-minutes`, `--minimum-pulse-width-us`,
 `--leak-min-flow-lpm`, `--leak-continuous-hours`, and
 `--leak-max-gap-minutes`.
-It writes daily CSV files and preview assets (`status.json`, 24-hour and
-14-day history JSON, `index.html`, and `chart.js`) in the output directory.
+It writes daily CSV files and preview assets (`status.json`, one-hour,
+24-hour, and 14-day history JSON, `index.html`, and `chart.js`) in the output
+directory.
 The settings file is `water_settings.txt` in that directory unless
 `--settings-file` is supplied. This is simulated data; it does not exercise
 the SD card or sensors. The supported options are shown in the simulator
 examples above; the current `--help` argument is not functional.
+
+The simulator can verify leak notification generation without contacting
+ntfy.sh or sending a phone notification:
+
+```sh
+./build/water_monitor --constant-flow-lpm 0.63 \
+  --duration-seconds 10800 --sample-seconds 60 \
+  --ntfy-topic simulator-topic --output-dir /tmp/water-ntfy-sim
+```
+
+With the current default leak settings, this produces one simulated ntfy
+request after the sustained-flow duration; the request is printed but not sent.
 
 ## Dashboard and API
 
@@ -278,9 +283,15 @@ Public GET routes:
 - `/` — dashboard page.
 - `/chart.js` — locally compiled chart renderer.
 - `/api/status` — current flow, pressure, leak, Wi-Fi profile status, SD, and
-  OTA status.
-- `/api/history?range=24h` or `/api/history?range=14d` — aggregate history
-  (5-minute buckets for 24 hours and hourly buckets for 14 days).
+  storage status.
+- `/api/history?range=1h`, `/api/history?range=24h`, or
+  `/api/history?range=14d` — aggregate history (1-minute buckets for one hour,
+  5-minute buckets for 24 hours, and hourly buckets for 14 days).
+
+The dashboard refresh interval can be selected as 2 or 4 seconds; it defaults
+to 2 seconds. The firmware samples every 2 seconds so new sensor readings are
+available at the faster setting. Dashboard measurements are displayed to a
+maximum of three decimal places.
 
 Routes that require the `X-Storage-Token` request header:
 
@@ -295,8 +306,7 @@ token-entry field. CSV imports are limited to 32 KiB, validated, and do not
 replace an existing daily file.
 
 The dashboard and aggregate history are public and read-only. There is no
-settings editor or firmware-update action in the dashboard/API; the page only
-shows OTA status. Invalid route parameters and unsupported routes are rejected.
+settings editor. Invalid route parameters and unsupported routes are rejected.
 
 All device HTTP routes use the same `ReliableWebServer` socket writer. It
 accounts for partial writes, waits and retries on temporary no-progress writes
@@ -366,77 +376,10 @@ minimum pulse width (0 microseconds, so filtering is disabled by default).
 Choose these only after measuring the actual flowmeter signal and comparing
 flow totals to a known volume.
 
-The device samples every 10 seconds by default. Daily CSV logs are written to
+The firmware samples every 2 seconds. Daily CSV logs are written to
 the SD card; before network time is available, the firmware uses an uptime
 log name. If the SD card is unavailable or logging falls behind, monitoring
 continues but some samples may not be logged.
-
-## Signed OTA releases
-
-The ESP32 updater is implemented to fetch the configured release manifest over
-HTTPS, verify its ECDSA/SHA-256 signature, board and version, and check the
-image size and SHA-256 while writing to the inactive OTA slot. It starts after
-essential network and monitoring tasks have started and a monitoring sample
-cycle has completed. A pending image is confirmed only after startup
-validation. The dashboard reports update status but cannot start an update.
-The recent hardware attempt failed at GitHub DNS lookup before manifest
-retrieval. Therefore, no hardware signature verification, image installation,
-boot confirmation, or rollback has been demonstrated. The host update
-simulator uses test data and a fake signature verifier; it does not perform a
-real update.
-
-The `Signed firmware release` GitHub Actions workflow runs when a `vMAJOR.MINOR.PATCH`
-tag is pushed. It checks out that tag, builds with the version taken from the
-tag, generates the exact manifest format expected by the firmware, signs it
-with ECDSA/SHA-256, checks the signature and trusted public key, and publishes
-these two release assets:
-
-```text
-esp32-c3-supermini.bin
-esp32-c3-supermini.manifest
-```
-
-Add the private key as the repository Actions secret (the command reads it
-from the file without displaying its contents):
-
-```sh
-gh secret set OTA_SIGNING_PRIVATE_KEY \
-  --repo IsaacOlmstead/esp32-water-leak-detector \
-  < "$HOME/.config/water-monitor-keys/ota-signing-private.pem"
-```
-
-Push a version tag to publish a release. The current PlatformIO default is
-`1.1.0`; tags override the compiled firmware version automatically:
-
-```sh
-git tag -a v1.1.0 -m "Release v1.1.0"
-git push origin v1.1.0
-```
-
-Verify that both expected assets were published:
-
-```sh
-gh release view v1.1.0 \
-  --repo IsaacOlmstead/esp32-water-leak-detector \
-  --json assets --jq '.assets[].name'
-```
-
-For a local signed build, set the same version as its tag before building.
-The helper defaults to the private key path above and writes ignored files
-under `release-assets/`:
-
-```sh
-WATER_FIRMWARE_VERSION=1.1.0 pio run -e esp32-c3-supermini
-python3 scripts/release.py package \
-  --tag v1.1.0 \
-  --firmware .pio/build/esp32-c3-supermini/firmware.bin
-```
-
-The updater accepts only a newer version and requires the downloaded image
-length to match the signed manifest exactly. A connected device checks
-immediately when its updater starts and then periodically. **A real signed
-update, boot confirmation, rollback, and recovery have not been tested on
-hardware.** Do not rely on OTA as the only recovery path.
 
 ## Security notes and known limitations
 
@@ -452,7 +395,7 @@ hardware.** Do not rely on OTA as the only recovery path.
   unterminated final record; this does not restore the partial record. The SD
   module was not connected during recent testing, so logging, this handling,
   and CSV import/export have not been hardware-verified. The writer has a
-  12-sample queue (about two minutes at the default sampling interval). If it
+  12-sample queue (about 24 seconds at the 2-second sampling interval). If it
   fills during a storage problem, samples can be dropped while water monitoring
   continues.
 - Monitor state is saved periodically, not after every measurement, so a
@@ -464,12 +407,9 @@ hardware.** Do not rely on OTA as the only recovery path.
   pressure divider/calibration, SD module compatibility, mDNS, and physical
   pin behavior need hardware measurements. Wi-Fi connection and failover have
   been observed but are not full Wi-Fi verification.
-- Native tests do not verify ESP32 GPIO, ADC, NVS, SD, TLS, cryptographic
-  verification, actual OTA installation, or boot rollback.
-- Never commit `include/secrets.h`, `include/ota_trust.h`, the storage token,
-  passwords, or the OTA private key.
+- Native tests do not verify ESP32 GPIO, ADC, NVS, SD, or physical pin behavior.
+- Never commit `include/secrets.h`, the storage token, or passwords.
 
 See [`docs/HARDWARE_TEST_CHECKLIST.md`](docs/HARDWARE_TEST_CHECKLIST.md) for
-the pre-power, functional, OTA, and recovery checks. Until those checks pass
-on the actual hardware, the project remains **hardware-unverified and not
-release-ready**.
+the pre-power and functional checks. Until those checks pass on the actual
+hardware, the project remains **hardware-unverified**.

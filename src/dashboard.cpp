@@ -306,19 +306,18 @@ std::string DashboardApi::statusJson() const {
            << ",\"sd_status\":" << jsonString(status_.sdStatus)
            << ",\"sd_message\":" << jsonString(status_.sdMessage)
            << ",\"sd_error\":" << jsonString(status_.sdError)
-           << ",\"ota_status\":" << jsonString(status_.otaStatus)
-           << ",\"ota_error\":" << jsonString(status_.otaError)
            << ",\"last_updated\":" << jsonString(status_.lastUpdated) << '}';
     return output.str();
 }
 
 std::string DashboardApi::historyJson(const std::string& range) const {
-    if (range != "24h" && range != "14d") {
-        throw std::invalid_argument("range must be 24h or 14d");
+    if (range != "1h" && range != "24h" && range != "14d") {
+        throw std::invalid_argument("range must be 1h, 24h, or 14d");
     }
-    const std::size_t bucketSeconds = range == "24h" ? 300 : 3600;
+    const std::size_t bucketSeconds =
+        range == "1h" ? 60 : range == "24h" ? 300 : 3600;
     const std::size_t bucketCount =
-        range == "24h" ? 288 : 14 * 24;
+        range == "1h" ? 60 : range == "24h" ? 288 : 14 * 24;
     const auto now = parseCsvTimestamp(status_.lastUpdated);
     if (!now) {
         return "{\"range\":" + jsonString(range) +
@@ -456,7 +455,8 @@ DashboardResponse DashboardApi::handle(const DashboardRequest& request) const {
             constexpr char prefix[] = "range=";
             if (request.query.rfind(prefix, 0) != 0 ||
                 request.query.find('&') != std::string::npos) {
-                throw std::invalid_argument("history requires range=24h or 14d");
+                throw std::invalid_argument(
+                    "history requires range=1h, 24h, or 14d");
             }
             return {200, "application/json",
                     historyJson(request.query.substr(sizeof(prefix) - 1))};
