@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cmath>
 #include <iomanip>
+#include <limits>
 #include <locale>
 #include <optional>
 #include <sstream>
@@ -17,6 +18,7 @@ namespace {
 struct Bucket {
     double flowTotal = 0.0;
     std::size_t sampleCount = 0;
+    std::uint64_t pulseCount = 0;
 };
 
 bool validDate(const std::string& date) {
@@ -191,7 +193,7 @@ bool parseCsvRecord(const std::string& line, SdCsvSample& sample) {
          fields[11] != "end")) {
         return false;
     }
-    sample = {fields[0], flow, change};
+    sample = {fields[0], flow, change, pulseCount};
     return true;
 }
 
@@ -246,9 +248,11 @@ std::string historyResponse(const std::string& range,
                             std::int64_t now,
                             std::int64_t currentDay) {
     const std::size_t bucketSeconds =
-        range == "1h" ? 60 : range == "24h" ? 300 : 3600;
+        range == "1m" ? 10 : range == "1h" ? 60 : range == "24h" ? 300
+                                                                  : 3600;
     const std::size_t bucketCount =
-        range == "1h" ? 60 : range == "24h" ? 288 : 14 * 24;
+        range == "1m" ? 6 : range == "1h" ? 60 : range == "24h" ? 288
+                                                                 : 14 * 24;
     const std::int64_t rangeSeconds =
         static_cast<std::int64_t>(bucketCount * bucketSeconds);
     const std::int64_t start = now - rangeSeconds;
@@ -269,7 +273,8 @@ std::string historyResponse(const std::string& range,
                       static_cast<double>(buckets[i].sampleCount);
         output << "{\"timestamp\":"
                << jsonString(formatIso8601Local(pointTime, 0))
-               << ",\"flow_lpm\":" << flow << '}';
+               << ",\"flow_lpm\":" << flow << ",\"pulse_count\":"
+               << buckets[i].pulseCount << '}';
     }
     output << "],\"daily_totals\":[";
     for (std::size_t i = 0; i < dailyTotals.size(); ++i) {
@@ -294,8 +299,9 @@ bool parseSdCsvRecord(const std::string& line, SdCsvSample& sample) {
 
 std::string SdCsvApi::historyJson(const std::string& range,
                                   const std::string& lastUpdated) {
-    if (range != "1h" && range != "24h" && range != "14d") {
-        throw std::invalid_argument("range must be 1h, 24h, or 14d");
+    if (range != "1m" && range != "1h" && range != "24h" &&
+        range != "14d") {
+        throw std::invalid_argument("range must be 1m, 1h, 24h, or 14d");
     }
     const auto now = parseCsvTimestamp(lastUpdated);
     if (!now) {
@@ -303,9 +309,11 @@ std::string SdCsvApi::historyJson(const std::string& range,
                ",\"points\":[],\"daily_totals\":[]}";
     }
     const std::size_t bucketSeconds =
-        range == "1h" ? 60 : range == "24h" ? 300 : 3600;
+        range == "1m" ? 10 : range == "1h" ? 60 : range == "24h" ? 300
+                                                                  : 3600;
     const std::size_t bucketCount =
-        range == "1h" ? 60 : range == "24h" ? 288 : 14 * 24;
+        range == "1m" ? 6 : range == "1h" ? 60 : range == "24h" ? 288
+                                                                 : 14 * 24;
     const std::string currentDate = dateFromTimestamp(lastUpdated);
     const auto currentDateUtc =
         parseIso8601Utc(currentDate + "T00:00:00Z");
@@ -357,6 +365,11 @@ std::string SdCsvApi::historyJson(const std::string& range,
                     buckets[bucket].flowTotal +=
                         sample.flowRateLitersPerMinute;
                     ++buckets[bucket].sampleCount;
+                    const auto remainingPulses =
+                        std::numeric_limits<std::uint64_t>::max() -
+                        buckets[bucket].pulseCount;
+                    buckets[bucket].pulseCount +=
+                        std::min(sample.pulseCount, remainingPulses);
                 },
                 error)) {
             throw std::runtime_error(error.empty()

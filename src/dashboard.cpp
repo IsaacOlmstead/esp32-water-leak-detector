@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iomanip>
 #include <locale>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -18,6 +19,7 @@ struct CsvSample {
     std::string timestamp;
     double flowRate = 0.0;
     double dailyChange = 0.0;
+    std::uint64_t pulseCount = 0;
 };
 
 std::string jsonString(const std::string& value) {
@@ -166,7 +168,7 @@ bool parseCsvRecord(const std::vector<std::string>& fields,
          fields[11] != "end")) {
         return false;
     }
-    sample = {fields[0], flow, dailyChange};
+    sample = {fields[0], flow, dailyChange, pulseCount};
     return true;
 }
 
@@ -269,6 +271,7 @@ void streamDay(const std::filesystem::path& csvPath, Callback callback) {
 struct Bucket {
     double flowTotal = 0.0;
     std::size_t samples = 0;
+    std::uint64_t pulseCount = 0;
 };
 
 bool validDate(const std::string& date) {
@@ -311,13 +314,16 @@ std::string DashboardApi::statusJson() const {
 }
 
 std::string DashboardApi::historyJson(const std::string& range) const {
-    if (range != "1h" && range != "24h" && range != "14d") {
-        throw std::invalid_argument("range must be 1h, 24h, or 14d");
+    if (range != "1m" && range != "1h" && range != "24h" &&
+        range != "14d") {
+        throw std::invalid_argument("range must be 1m, 1h, 24h, or 14d");
     }
     const std::size_t bucketSeconds =
-        range == "1h" ? 60 : range == "24h" ? 300 : 3600;
+        range == "1m" ? 10 : range == "1h" ? 60 : range == "24h" ? 300
+                                                                  : 3600;
     const std::size_t bucketCount =
-        range == "1h" ? 60 : range == "24h" ? 288 : 14 * 24;
+        range == "1m" ? 6 : range == "1h" ? 60 : range == "24h" ? 288
+                                                                 : 14 * 24;
     const auto now = parseCsvTimestamp(status_.lastUpdated);
     if (!now) {
         return "{\"range\":" + jsonString(range) +
@@ -362,6 +368,11 @@ std::string DashboardApi::historyJson(const std::string& range) const {
                     std::min(bucket, buckets.size() - 1);
                 buckets[boundedBucket].flowTotal += sample.flowRate;
                 ++buckets[boundedBucket].samples;
+                const auto remainingPulses =
+                    std::numeric_limits<std::uint64_t>::max() -
+                    buckets[boundedBucket].pulseCount;
+                buckets[boundedBucket].pulseCount +=
+                    std::min(sample.pulseCount, remainingPulses);
             });
         }
     }
@@ -386,7 +397,8 @@ std::string DashboardApi::historyJson(const std::string& range) const {
                                 : bucket.flowTotal /
                                       static_cast<double>(bucket.samples);
         output << "{\"timestamp\":" << jsonString(formatUtc(pointTime))
-               << ",\"flow_lpm\":" << flow << '}';
+               << ",\"flow_lpm\":" << flow << ",\"pulse_count\":"
+               << bucket.pulseCount << '}';
     }
     output << "],\"daily_totals\":[";
     const std::string anchorDate = dateFromTimestamp(status_.lastUpdated);
@@ -456,7 +468,7 @@ DashboardResponse DashboardApi::handle(const DashboardRequest& request) const {
             if (request.query.rfind(prefix, 0) != 0 ||
                 request.query.find('&') != std::string::npos) {
                 throw std::invalid_argument(
-                    "history requires range=1h, 24h, or 14d");
+                    "history requires range=1m, 1h, 24h, or 14d");
             }
             return {200, "application/json",
                     historyJson(request.query.substr(sizeof(prefix) - 1))};

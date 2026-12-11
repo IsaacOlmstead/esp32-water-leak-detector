@@ -284,9 +284,14 @@ Public GET routes:
 - `/chart.js` — locally compiled chart renderer.
 - `/api/status` — current flow, pressure, leak, Wi-Fi profile status, SD, and
   storage status.
-- `/api/history?range=1h`, `/api/history?range=24h`, or
-  `/api/history?range=14d` — aggregate history (1-minute buckets for one hour,
-  5-minute buckets for 24 hours, and hourly buckets for 14 days).
+- `/api/history?range=1m`, `/api/history?range=1h`,
+  `/api/history?range=24h`, or `/api/history?range=14d` — aggregate flow
+  history (10-second buckets for the last minute, 1-minute buckets for one hour,
+  5-minute buckets for 24 hours, and hourly buckets for 14 days). History
+  points include average flow and the exact pulse count in each bucket.
+
+The flow chart can be panned horizontally to inspect older points. Hover or
+tap a point to see its timestamp, flow rate, and pulse count.
 
 The dashboard refresh interval can be selected as 2 or 4 seconds; it defaults
 to 2 seconds. The firmware samples every 2 seconds so new sensor readings are

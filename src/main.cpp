@@ -736,9 +736,9 @@ void setupDashboardRoutes() {
     webServer.on("/api/history", HTTP_GET, [] {
         disableDashboardCaching();
         if (webServer.args() != 1 || webServer.argName(0) != "range" ||
-            (webServer.arg(0) != "1h" && webServer.arg(0) != "24h" &&
-             webServer.arg(0) != "14d")) {
-            sendBadRequest("range must be 1h, 24h, or 14d");
+            (webServer.arg(0) != "1m" && webServer.arg(0) != "1h" &&
+             webServer.arg(0) != "24h" && webServer.arg(0) != "14d")) {
+            sendBadRequest("range must be 1m, 1h, 24h, or 14d");
             return;
         }
         if (!sdMounted.load(std::memory_order_relaxed)) {

@@ -3,6 +3,7 @@
 #include "csv_format.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 
@@ -10,6 +11,7 @@ struct SdCsvSample {
     std::string timestamp;
     double flowRateLitersPerMinute = 0.0;
     double dailyChangeLiters = 0.0;
+    std::uint64_t pulseCount = 0;
 };
 
 class SdCsvRepository {

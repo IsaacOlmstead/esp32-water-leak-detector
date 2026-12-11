@@ -306,10 +306,14 @@ void testDashboardDataApiAndPrivacy() {
                 statusJson.find("wifi") == std::string::npos,
             "status API exposes required public monitor state");
     const std::string history24 = api.historyJson("24h");
+    const std::string history1m = api.historyJson("1m");
     const std::string history1h = api.historyJson("1h");
     const std::string history14 = api.historyJson("14d");
     require(countOccurrences(history1h, "\"flow_lpm\"") == 60,
             "1-hour history contains 1-minute buckets");
+    require(countOccurrences(history1m, "\"flow_lpm\"") == 6 &&
+                countOccurrences(history1m, "\"pulse_count\":10") == 2,
+            "last-minute history returns six 10-second buckets with exact pulse totals");
     require(countOccurrences(history24, "\"flow_lpm\"") == 288,
             "24-hour history contains 5-minute buckets");
     require(countOccurrences(history14, "\"flow_lpm\"") == 336,
@@ -336,6 +340,9 @@ void testDashboardDataApiAndPrivacy() {
     require(countOccurrences(emptyApi.historyJson("1h"), "\"flow_lpm\"") ==
                 60,
             "empty SD directory returns bounded 1-hour history");
+    require(countOccurrences(emptyApi.historyJson("1m"), "\"flow_lpm\"") ==
+                    6,
+                "empty SD directory returns bounded last-minute history");
     DashboardStatus clockUnavailable = status;
     clockUnavailable.lastUpdated.clear();
     require(DashboardApi(emptyDirectory, clockUnavailable)
@@ -368,6 +375,7 @@ void testDashboardDataApiAndPrivacy() {
     const std::vector<DashboardRequest> requests = {
         {"GET", "/api/status", ""},
         {"GET", "/api/history", "range=24h"},
+        {"GET", "/api/history", "range=1m"},
         {"GET", "/api/history", "range=1h"},
         {"GET", "/api/history", "range=14d"},
         {"GET", "/api/day", "date=2026-12-01"},
@@ -401,7 +409,10 @@ void testDashboardDataApiAndPrivacy() {
                     std::string::npos &&
                 dashboardHtml.find("toFixed(3)") != std::string::npos &&
                 dashboardHtml.find("value=\"1h\">Last hour") !=
-                    std::string::npos,
+                    std::string::npos &&
+                dashboardHtml.find("value=\"1m\">Last minute") !=
+                    std::string::npos &&
+                dashboardHtml.find("chart-scroll") != std::string::npos,
             "dashboard defaults to 2-second refresh and formats readings to 3 decimals");
     require(api.handle({"POST", "/api/status", ""}).statusCode == 405,
             "dashboard API rejects non-GET methods");
@@ -410,10 +421,12 @@ void testDashboardDataApiAndPrivacy() {
             "history rejects extra parameters");
     require(api.handle({"GET", "/api/history", "range=1h"}).statusCode == 200,
             "dashboard API serves last-hour flow history");
+    require(api.handle({"GET", "/api/history", "range=1m"}).statusCode == 200,
+            "dashboard API serves last-minute flow history");
     require(api.handle({"GET", "/", ""}).body.find("Barn water monitor") !=
                 std::string::npos,
             "dashboard UI is served at the root route");
-    require(api.handle({"GET", "/chart.js", ""}).body.find("1.0.0") !=
+    require(api.handle({"GET", "/chart.js", ""}).body.find("1.1.0") !=
                 std::string::npos,
             "dashboard serves its pinned local chart script");
 }
@@ -539,6 +552,8 @@ void testCsvAndOfflineSimulation() {
             "CSV records ISO 8601 timestamp");
     require(std::filesystem::exists(directory.path() / "history-1h.json"),
             "simulator exports a last-hour history preview");
+    require(std::filesystem::exists(directory.path() / "history-1m.json"),
+            "simulator exports a last-minute history preview");
 
     config.durationSeconds = 30;
     config.startTimeUtc = parseIso8601Utc("2026-11-30T23:59:40Z");
@@ -902,6 +917,11 @@ void testSdCsvHistoryImportExportRoutes() {
                 history.find("\"date\":\"2026-12-01\",\"volume_l\":0.5") !=
                     std::string::npos,
             "SD history route returns bounded buckets and daily totals");
+    const std::string history1m =
+        api.historyJson("1m", "2026-12-01T12:00:10+00:00");
+    require(countOccurrences(history1m, "\"flow_lpm\"") == 6 &&
+                countOccurrences(history1m, "\"pulse_count\":5") == 1,
+            "SD history returns the last minute and exact pulse totals");
     require(countOccurrences(
                 api.historyJson("1h", "2026-12-01T12:00:10+00:00"),
                 "\"flow_lpm\"") == 60,
