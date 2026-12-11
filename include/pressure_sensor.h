@@ -4,8 +4,9 @@
 
 struct PressureReading {
     bool valid = false;
+    double rawAdcCounts = 0.0;
     double sensorVoltage = 0.0;
     double pressurePsi = 0.0;
 };
 
-PressureReading pressureFromAdcMilliVolts(std::uint32_t adcMilliVolts);
+PressureReading pressureFromAdcRawCounts(double rawAdcCounts);

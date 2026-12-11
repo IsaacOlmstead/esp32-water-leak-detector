@@ -172,6 +172,10 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
             measurement.leakEvent = "start";
             ++result.leakAlertCount;
             leakAlertActive = true;
+            if (const auto notification =
+                    ntfyNotificationForLeakEvent(config.ntfyTopic, leakEvent)) {
+                result.ntfyNotifications.push_back(*notification);
+            }
         } else if (leakEvent == LeakEvent::Ended) {
             measurement.leakEvent = "end";
             ++result.leakAlertEndCount;
@@ -218,12 +222,6 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
         ++sampleIndex;
         ++result.sampleCount;
 
-        if (config.updateSimulator) {
-            config.updateSimulator->tick(
-                elapsedSeconds, config.wifiAvailable,
-                result.storageAvailable, true, true);
-        }
-
         if (config.restartAfterSamples > 0 &&
             sampleIndex == config.restartAfterSamples &&
             result.persistenceAvailable) {
@@ -257,23 +255,13 @@ SimulationResult runSimulation(const SimulatorConfig& config) {
         result.dashboardStatus.sdError =
             "Check storage availability; monitoring continued.";
     }
-    if (config.updateSimulator) {
-        result.updateState = config.updateSimulator->state();
-        result.updateError = config.updateSimulator->lastError();
-        result.dashboardStatus.otaStatus =
-            result.updateError.empty() ? updateStateName(result.updateState)
-                                       : "failed";
-        if (!result.updateError.empty()) {
-            result.dashboardStatus.otaError =
-                "Update not installed; check local diagnostics and retry.";
-        }
-    }
     try {
         std::filesystem::create_directories(config.outputDirectory);
         const DashboardApi dashboard(config.outputDirectory,
                                      result.dashboardStatus);
         const std::pair<const char*, std::string> files[] = {
             {"status.json", dashboard.statusJson()},
+            {"history-1h.json", dashboard.historyJson("1h")},
             {"history.json", dashboard.historyJson("14d")},
             {"history-24h.json", dashboard.historyJson("24h")},
             {"index.html", dashboardIndexHtml()},

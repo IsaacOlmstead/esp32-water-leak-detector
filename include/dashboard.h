@@ -16,8 +16,6 @@ struct DashboardStatus {
     std::string sdStatus = "unavailable";
     std::string sdMessage;
     std::string sdError;
-    std::string otaStatus = "not checked";
-    std::string otaError;
     std::string lastUpdated;
 };
 

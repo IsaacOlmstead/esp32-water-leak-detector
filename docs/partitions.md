@@ -1,4 +1,4 @@
-# Configured 4 MB OTA partition layout
+# Configured 4 MB partition layout
 
 The `esp32-c3-supermini` PlatformIO environment selects this table with
 `board_build.partitions = partitions.csv`. The `esp32-c3-devkitm-1` board
@@ -9,29 +9,15 @@ below are hexadecimal; ranges are end-exclusive.
 | --- | --- | ---: | ---: | ---: |
 | Bootloader, partition table, reserved gap | reserved | `0x000000` | `0x009000` | `0x009000` |
 | `nvs` | data/nvs | `0x009000` | `0x005000` | `0x00E000` |
-| `otadata` | data/ota | `0x00E000` | `0x002000` | `0x010000` |
-| `ota_0` | app/ota_0 | `0x010000` | `0x1F0000` | `0x200000` |
-| `ota_1` | app/ota_1 | `0x200000` | `0x1F0000` | `0x3F0000` |
+| `factory` | app/factory | `0x010000` | `0x3E0000` | `0x3F0000` |
 | `coredump` | data/coredump | `0x3F0000` | `0x010000` | `0x400000` |
 
 The ranges total exactly `0x400000` bytes (4 MiB), including the reserved
 `0x000000`–`0x009000` area used by the bootloader, partition table, and gap.
-Both application slots start at 64 KiB-aligned offsets and have 64 KiB-aligned
-sizes. Each slot is `0x1F0000` (2,031,616) bytes. NVS and OTA metadata remain
-preserved, as does the 64 KiB coredump partition.
+There is an unused `0x2000`-byte gap between NVS and the firmware partition.
+The firmware partition is 64 KiB aligned and uses the flash space up to the
+coredump partition. NVS and the 64 KiB coredump partition are preserved.
 
-There is no flash filesystem partition. The dashboard assets are compiled into
+There is no flash filesystem partition. Dashboard assets are compiled into
 firmware, monitor settings and totals use NVS, and measurement logs use the
-removable SD card.
-
-The firmware updater uses ESP-IDF to select the next OTA app partition, checks
-the signed manifest size against that partition's actual size, and installs
-only into the non-running slot. The native update simulator uses the same
-`0x1F0000` slot limit. The current ESP32-C3 `.bin` is 1,616,864 bytes
-(79.59% of a slot), leaving 414,752 bytes free (20.41%). The release manifest
-must contain the exact generated `.bin` byte count.
-
-Devices already running the previous partition layout cannot resize their
-partitions through OTA. A device with that old table would need a one-time
-USB/serial flash of the new partition table and firmware. Per the project
-owner, no devices are running the old layout yet.
+removable SD card. Firmware must be installed over USB/serial.

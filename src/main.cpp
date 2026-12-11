@@ -5,15 +5,16 @@
 
 #include <Arduino.h>
 #include <ESPmDNS.h>
+#include <HTTPClient.h>
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <esp_ota_ops.h>
-#include <esp_partition.h>
+#include <ctime>
 #include <esp_system.h>
 #include <errno.h>
 #include <lwip/sockets.h>
@@ -25,17 +26,11 @@
 #include "flow_sensor_status.h"
 #include "flow_monitor.h"
 #include "leak_detector.h"
-#include "ota_updater.h"
-#include "ota_startup_validation.h"
+#include "ntfy_notification.h"
+#include "ntfy_root_ca.h"
 #include "pressure_sensor.h"
 #include "sd_csv_api.h"
 #include "wifi_failover.h"
-
-#if __has_include("ota_trust.h")
-#include "ota_trust.h"
-#else
-#include "ota_trust.example.h"
-#endif
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -52,7 +47,7 @@
 #endif
 
 #ifndef WATER_WIFI_BACKUP_SSID
-#define WATER_WIFI_BACKUP_SSID "J&J"
+#define WATER_WIFI_BACKUP_SSID "YOUR_BACKUP_WIFI_SSID"
 #endif
 
 #ifndef WATER_WIFI_BACKUP_PASSWORD
@@ -63,13 +58,9 @@
 #define WATER_STORAGE_API_TOKEN ""
 #endif
 
-#if !defined(CONFIG_APP_ROLLBACK_ENABLE)
-#error "OTA updates require ESP-IDF application rollback support"
+#ifndef WATER_NTFY_TOPIC
+#define WATER_NTFY_TOPIC ""
 #endif
-
-extern "C" bool verifyRollbackLater() {
-    return true;
-}
 
 namespace {
 struct RuntimeStatus {
@@ -78,6 +69,7 @@ struct RuntimeStatus {
     double lifetimeLiters = 0.0;
     bool leakAlert = false;
     double pressurePsi = 0.0;
+    double pressureRawAdc = 0.0;
     bool pressureSampled = false;
     bool pressureValid = false;
     std::uint64_t uptimeSeconds = 0;
@@ -173,12 +165,15 @@ std::atomic<bool> sdMounted{false};
 std::atomic<bool> sdLoggingDegraded{false};
 std::atomic<bool> sensorReady{false};
 std::atomic<bool> flowPulseObserved{false};
-std::atomic<bool> networkTaskReady{false};
-std::atomic<bool> monitorCycleCompleted{false};
 std::atomic<WifiPublicStatus> wifiStatus{WifiPublicStatus::WaitingForPrimary};
+std::atomic<WifiNetwork> currentWifiNetwork{WifiNetwork::Primary};
+std::atomic<bool> wifiConnected{false};
+std::atomic<bool> wifiAttemptFailed{false};
+std::atomic<std::uint8_t> lastDisconnectReason{0};
 RuntimeStatus runtimeStatus;
 MonitorContext monitorContext;
 QueueHandle_t storageQueue = nullptr;
+QueueHandle_t ntfyQueue = nullptr;
 SemaphoreHandle_t sdAccessMutex = nullptr;
 portMUX_TYPE runtimeStatusMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -323,6 +318,7 @@ void updateRuntimeStatus(const Measurement& measurement, bool leakAlertActive,
     runtimeStatus.lifetimeLiters = measurement.totalVolumeLiters;
     runtimeStatus.leakAlert = leakAlertActive;
     runtimeStatus.pressurePsi = pressure.pressurePsi;
+    runtimeStatus.pressureRawAdc = pressure.rawAdcCounts;
     runtimeStatus.pressureSampled = true;
     runtimeStatus.pressureValid = pressure.valid;
     runtimeStatus.uptimeSeconds = measurement.uptimeSeconds;
@@ -337,14 +333,26 @@ void updateRuntimeStatus(const Measurement& measurement, bool leakAlertActive,
 }
 
 PressureReading samplePressureSensor() {
+    std::uint64_t totalRawAdc = 0;
     std::uint64_t totalMilliVolts = 0;
     for (std::uint8_t sample = 0;
          sample < PressureConfig::kSamplesPerReading; ++sample) {
+        totalRawAdc += analogReadRaw(HardwarePins::kPressureAdcPin);
         totalMilliVolts += analogReadMilliVolts(HardwarePins::kPressureAdcPin);
     }
-    const auto averageMilliVolts = static_cast<std::uint32_t>(
-        totalMilliVolts / PressureConfig::kSamplesPerReading);
-    return pressureFromAdcMilliVolts(averageMilliVolts);
+    const double averageRawAdc =
+        static_cast<double>(totalRawAdc) / PressureConfig::kSamplesPerReading;
+    const double averageMilliVolts =
+        static_cast<double>(totalMilliVolts) / PressureConfig::kSamplesPerReading;
+    const PressureReading reading =
+        pressureFromAdcRawCounts(averageRawAdc);
+    Serial.printf(
+        "Pressure ADC GPIO%d: raw_avg=%.9f/4095 adc_avg=%.9fmV "
+        "sensor=%.9fV pressure=%.12fPSI valid=%s\n",
+        HardwarePins::kPressureAdcPin,
+        averageRawAdc, averageMilliVolts, reading.sensorVoltage,
+        reading.pressurePsi, reading.valid ? "yes" : "no");
+    return reading;
 }
 
 void monitorTask(void*) {
@@ -375,7 +383,7 @@ void monitorTask(void*) {
         Measurement measurement = monitor.recordSample(
             pulseCount, settings.sampleIntervalSeconds, utcTimeSeconds,
             uptimeSeconds,
-            WiFi.status() == WL_CONNECTED,
+            wifiConnected.load(std::memory_order_acquire),
             sensorReady.load(std::memory_order_relaxed)
                 ? std::string{}
                 : pulseCounter.lastError());
@@ -402,6 +410,11 @@ void monitorTask(void*) {
             measurement.leakEvent = "start";
             leakAlertActive = true;
             Serial.println("Leak alert started");
+            if (ntfyQueue == nullptr ||
+                xQueueSend(ntfyQueue, &leakEvent, 0) != pdTRUE) {
+                Serial.println(
+                    "ntfy: leak alert could not be queued for delivery");
+            }
         } else if (leakEvent == LeakEvent::Ended) {
             measurement.leakEvent = "end";
             leakAlertActive = false;
@@ -430,7 +443,6 @@ void monitorTask(void*) {
                 Serial.println("NVS monitor state save failed");
             }
         }
-        monitorCycleCompleted.store(true, std::memory_order_release);
     }
 }
 
@@ -495,65 +507,85 @@ void storageTask(void*) {
     }
 }
 
-void rollbackPendingOta(const char* reason) {
-    Serial.print("OTA boot validation failed: ");
-    Serial.println(reason);
-    setOtaStatus(OtaPublicStatus::Failed, OtaPublicError::BootValidation);
-    const esp_err_t result = esp_ota_mark_app_invalid_rollback_and_reboot();
-    if (result != ESP_OK) {
-        Serial.printf("OTA rollback request failed: %s\n",
-                      esp_err_to_name(result));
+bool waitForNtfyReadiness(std::uint32_t timeoutMs) {
+    const std::uint32_t startedAt = millis();
+    constexpr std::time_t kValidClockEpoch = 1700000000;
+    while (millis() - startedAt < timeoutMs) {
+        if (wifiConnected.load(std::memory_order_acquire) &&
+            std::time(nullptr) >= kValidClockEpoch) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
-    ESP.restart();
+    return false;
 }
 
-bool validateOtaBoot(bool essentialTasksStarted) {
-    const esp_partition_t* running = esp_ota_get_running_partition();
-    if (running == nullptr) {
-        Serial.println("OTA running partition is unavailable");
-        setOtaStatus(OtaPublicStatus::Failed,
-                     OtaPublicError::BootValidation);
-        return false;
-    }
-    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
-    const esp_err_t stateResult = esp_ota_get_state_partition(running, &state);
+bool publishNtfyNotification(const NtfyNotification& notification,
+                            int& responseCode) {
+    WiFiClientSecure secureClient;
+    secureClient.setCACert(kNtfyRootCa);
+    secureClient.setHandshakeTimeout(5);
+    secureClient.setTimeout(5000);
 
-    if (stateResult == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY) {
-        setOtaStatus(OtaPublicStatus::Validating);
-        if (!essentialTasksStarted) {
-            rollbackPendingOta(
-                "required network or monitoring task did not start");
-            return false;
-        }
-        const esp_err_t result = esp_ota_mark_app_valid_cancel_rollback();
-        if (result != ESP_OK) {
-            Serial.printf("OTA validation confirmation failed: %s\n",
-                          esp_err_to_name(result));
-            rollbackPendingOta("could not confirm the new image");
-            return false;
-        }
-        Serial.println("OTA boot validation passed");
-        setOtaStatus(OtaPublicStatus::Confirmed);
-        return true;
+    HTTPClient http;
+    http.setConnectTimeout(5000);
+    http.setTimeout(8000);
+    if (!http.begin(secureClient, String(notification.url.c_str()))) {
+        responseCode = -1;
+        return false;
     }
+    http.addHeader("Content-Type", "text/plain; charset=utf-8");
+    http.addHeader("Title", notification.title.c_str());
+    http.addHeader("Priority", "high");
+    http.addHeader("Tags", "warning,droplet");
+    responseCode = http.POST(notification.body.c_str());
+    http.end();
+    return responseCode >= 200 && responseCode < 300;
+}
 
-    if (stateResult != ESP_OK && stateResult != ESP_ERR_NOT_FOUND) {
-        Serial.printf("OTA image state could not be read: %s\n",
-                      esp_err_to_name(stateResult));
-        rollbackPendingOta("could not read the running image state");
-        return false;
+void ntfyTask(void*) {
+    for (;;) {
+        LeakEvent event = LeakEvent::None;
+        if (ntfyQueue == nullptr ||
+            xQueueReceive(ntfyQueue, &event, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        const auto notification =
+            ntfyNotificationForLeakEvent(WATER_NTFY_TOPIC, event);
+        if (!notification.has_value()) {
+            continue;
+        }
+        if (!waitForNtfyReadiness(120000)) {
+            Serial.println(
+                "ntfy: network or synchronized clock unavailable; alert not sent");
+            continue;
+        }
+
+        bool published = false;
+        int responseCode = -1;
+        for (std::uint8_t attempt = 0; attempt < 3; ++attempt) {
+            if (!wifiConnected.load(std::memory_order_acquire)) {
+                responseCode = -2;
+            } else {
+                published =
+                    publishNtfyNotification(*notification, responseCode);
+            }
+            if (published || (responseCode > 0 && responseCode < 500)) {
+                break;
+            }
+            if (attempt < 2) {
+                vTaskDelay(pdMS_TO_TICKS(1000U << attempt));
+            }
+        }
+        if (published) {
+            Serial.printf("ntfy: leak notification delivered (HTTP %d)\n",
+                          responseCode);
+        } else {
+            Serial.printf("ntfy: leak notification failed (HTTP %d)\n",
+                          responseCode);
+        }
     }
-    if (!essentialTasksStarted) {
-        setOtaStatus(OtaPublicStatus::Failed, OtaPublicError::ServiceStart);
-        return false;
-    }
-    if (esp_ota_get_last_invalid_partition() != nullptr) {
-        setOtaStatus(OtaPublicStatus::RolledBack,
-                     OtaPublicError::BootValidation);
-        return true;
-    }
-    setOtaStatus(OtaPublicStatus::Ready);
-    return true;
 }
 
 bool validDate(const String& date) {
@@ -578,6 +610,13 @@ bool validDate(const String& date) {
 void sendBadRequest(const char* message) {
     webServer.send(400, "application/json",
                    String("{\"error\":\"") + message + "\"}");
+}
+
+void disableDashboardCaching() {
+    webServer.sendHeader(
+        "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+    webServer.sendHeader("Pragma", "no-cache");
+    webServer.sendHeader("Expires", "0");
 }
 
 class SdAccessGuard {
@@ -615,22 +654,23 @@ bool requireStorageApiToken() {
 }
 
 String dashboardStatusJson() {
-    const OtaStatusSnapshot ota = otaStatusSnapshot();
     const bool mounted = sdMounted.load(std::memory_order_relaxed);
     const bool degraded = sdLoggingDegraded.load(std::memory_order_relaxed);
     const RuntimeStatus status = currentRuntimeStatus();
     String body = "{\"flow_rate_lpm\":";
-    body += String(status.flowRateLitersPerMinute, 6);
+    body += String(status.flowRateLitersPerMinute, 9);
     body += ",\"today_liters\":";
-    body += String(status.todayLiters, 6);
+    body += String(status.todayLiters, 9);
     body += ",\"lifetime_liters\":";
-    body += String(status.lifetimeLiters, 6);
+    body += String(status.lifetimeLiters, 9);
     body += ",\"leak_alert\":";
     body += status.leakAlert ? "true" : "false";
     body += ",\"pressure_psi\":";
     body += status.pressureSampled && status.pressureValid
-                ? String(status.pressurePsi, 2)
+                ? String(status.pressurePsi, 9)
                 : "null";
+    body += ",\"pressure_adc_raw\":";
+    body += status.pressureSampled ? String(status.pressureRawAdc, 3) : "null";
     body += ",\"pressure_status\":\"";
     body += !status.pressureSampled
                 ? "initializing"
@@ -671,10 +711,6 @@ String dashboardStatusJson() {
     body += mounted
                 ? (degraded ? "Check card status and local serial logs." : "")
                 : "Check card seating, power, and FAT format.";
-    body += "\",\"ota_status\":\"";
-    body += otaStatusText(ota.status);
-    body += "\",\"ota_error\":\"";
-    body += otaErrorText(ota.error);
     body += "\",\"last_updated\":\"";
     body += status.lastUpdated;
     body += "\"}";
@@ -685,19 +721,24 @@ void setupDashboardRoutes() {
     const char* requestHeaders[] = {"X-Storage-Token"};
     webServer.collectHeaders(requestHeaders, 1);
     webServer.on("/", HTTP_GET, [] {
+        disableDashboardCaching();
         webServer.send(200, "text/html; charset=utf-8", dashboardIndexHtml());
     });
     webServer.on("/chart.js", HTTP_GET, [] {
+        disableDashboardCaching();
         webServer.send(200, "application/javascript; charset=utf-8",
                        dashboardChartJs());
     });
     webServer.on("/api/status", HTTP_GET, [] {
+        disableDashboardCaching();
         webServer.send(200, "application/json", dashboardStatusJson());
     });
     webServer.on("/api/history", HTTP_GET, [] {
+        disableDashboardCaching();
         if (webServer.args() != 1 || webServer.argName(0) != "range" ||
-            (webServer.arg(0) != "24h" && webServer.arg(0) != "14d")) {
-            sendBadRequest("range must be 24h or 14d");
+            (webServer.arg(0) != "1h" && webServer.arg(0) != "24h" &&
+             webServer.arg(0) != "14d")) {
+            sendBadRequest("range must be 1h, 24h, or 14d");
             return;
         }
         if (!sdMounted.load(std::memory_order_relaxed)) {
@@ -872,11 +913,63 @@ bool startDashboardAccessPoint() {
     return true;
 }
 
+void startWifiAttempt(WifiNetwork target, WifiFailover& failover) {
+    currentWifiNetwork.store(target, std::memory_order_relaxed);
+    wifiConnected.store(false, std::memory_order_release);
+    wifiAttemptFailed.store(false, std::memory_order_release);
+    lastDisconnectReason.store(0, std::memory_order_relaxed);
+    const char* ssid = target == WifiNetwork::Primary
+                           ? WATER_WIFI_SSID
+                           : WATER_WIFI_BACKUP_SSID;
+    const char* password = target == WifiNetwork::Primary
+                               ? WATER_WIFI_PASSWORD
+                               : WATER_WIFI_BACKUP_PASSWORD;
+    const char* network = target == WifiNetwork::Primary ? "primary" : "backup";
+
+    Serial.printf("Wi-Fi: attempting %s profile\n", network);
+    if (ssid[0] == '\0') {
+        Serial.printf("Wi-Fi: %s SSID is not configured\n", network);
+        wifiAttemptFailed.store(false, std::memory_order_release);
+        failover.failAttempt(millis());
+        return;
+    }
+
+    WiFi.disconnect(false, true);
+    const wl_status_t beginStatus = WiFi.begin(ssid, password);
+    lastDisconnectReason.store(0, std::memory_order_relaxed);
+    wifiAttemptFailed.store(false, std::memory_order_release);
+    if (beginStatus == WL_CONNECT_FAILED) {
+        Serial.printf("Wi-Fi: %s profile begin failed\n", network);
+        wifiAttemptFailed.store(true, std::memory_order_release);
+    }
+}
+
 void networkTask(void*) {
+    WiFi.persistent(false);
+    // The application failover loop reconnects and chooses primary/backup profiles.
+    WiFi.setAutoReconnect(false);
     WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
-        if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
-            Serial.printf("Wi-Fi station disconnected, reason=%u\n",
-                          info.wifi_sta_disconnected.reason);
+        if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+            const WifiNetwork target =
+                currentWifiNetwork.load(std::memory_order_relaxed);
+            Serial.printf("Wi-Fi: associated with %s profile\n",
+                          target == WifiNetwork::Primary ? "primary" : "backup");
+        } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+            wifiConnected.store(true, std::memory_order_release);
+            wifiAttemptFailed.store(false, std::memory_order_release);
+            Serial.print("Wi-Fi: got IP ");
+            Serial.println(IPAddress(info.got_ip.ip_info.ip.addr));
+        } else if (event == ARDUINO_EVENT_WIFI_STA_LOST_IP) {
+            wifiConnected.store(false, std::memory_order_release);
+            wifiAttemptFailed.store(true, std::memory_order_release);
+            Serial.println("Wi-Fi: lost IP");
+        } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+            const auto reason = info.wifi_sta_disconnected.reason;
+            wifiConnected.store(false, std::memory_order_release);
+            lastDisconnectReason.store(reason, std::memory_order_relaxed);
+            wifiAttemptFailed.store(true, std::memory_order_release);
+            Serial.printf("Wi-Fi: disconnected, reason=%u\n",
+                          static_cast<unsigned>(reason));
         } else if (event == ARDUINO_EVENT_WIFI_AP_START) {
             Serial.println("Dashboard hotspot radio started");
         } else if (event == ARDUINO_EVENT_WIFI_AP_STACONNECTED) {
@@ -884,44 +977,36 @@ void networkTask(void*) {
         }
     });
     WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(false);
+    if (!WiFi.setTxPower(WIFI_POWER_8_5dBm)) {
+        Serial.println("Wi-Fi: could not set requested transmit power");
+    }
     setupDashboardRoutes();
     webServer.begin();
-    networkTaskReady.store(true, std::memory_order_release);
-    const int scannedNetworks = WiFi.scanNetworks();
-bool primaryNetworkVisible = false;
-
-Serial.printf("Wi-Fi scan found %d networks:\n", scannedNetworks);
-
-for (int index = 0; index < scannedNetworks; ++index) {
-    const String scannedSsid = WiFi.SSID(index);
-
-    Serial.printf(
-        "  SSID='%s' | RSSI=%d dBm | Channel=%d | Security=%d\n",
-        scannedSsid.c_str(),
-        WiFi.RSSI(index),
-        WiFi.channel(index),
-        static_cast<int>(WiFi.encryptionType(index)));
-
-    primaryNetworkVisible =
-        primaryNetworkVisible || scannedSsid == WATER_WIFI_SSID;
-}
-
-Serial.printf("Configured primary %s\n",
-              primaryNetworkVisible ? "visible" : "not visible");
-
-WiFi.scanDelete();
     WifiFailover failover;
     bool accessPointFallbackAttempted = false;
     bool accessPointFallback = false;
     bool timeSyncStarted = false;
     for (;;) {
-        const bool connected = WiFi.status() == WL_CONNECTED;
+        const bool connected =
+            wifiConnected.load(std::memory_order_acquire);
         const std::uint32_t now = millis();
+        if (connected && accessPointFallback) {
+            WiFi.softAPdisconnect(false);
+            WiFi.mode(WIFI_STA);
+            accessPointFallback = false;
+            accessPointFallbackAttempted = false;
+            Serial.println("Wi-Fi: dashboard hotspot stopped after reconnect");
+        }
+        if (!connected && mdnsStarted) {
+            MDNS.end();
+            mdnsStarted = false;
+        }
         if (!connected && !accessPointFallbackAttempted &&
             failover.initialProfilesExhausted()) {
             accessPointFallbackAttempted = true;
-            if (WiFi.mode(WIFI_AP)) {
+            Serial.println(
+                "Wi-Fi: both profiles exhausted; retry round paused");
+            if (WiFi.mode(WIFI_AP_STA)) {
                 accessPointFallback = startDashboardAccessPoint();
             }
             if (!accessPointFallback) {
@@ -929,40 +1014,31 @@ WiFi.scanDelete();
             }
         }
 
-        const auto attempt = accessPointFallback
-                                 ? std::optional<WifiNetwork>{}
-                                 : failover.poll(now, connected);
+        const bool attemptFailed =
+            wifiAttemptFailed.exchange(false, std::memory_order_acq_rel);
+        const bool timedOut = !connected && failover.attemptTimedOut(now);
+        if (!connected && (attemptFailed || timedOut)) {
+            Serial.printf("Wi-Fi: attempt failed, reason=%u%s\n",
+                          static_cast<unsigned>(
+                              lastDisconnectReason.load(
+                                  std::memory_order_relaxed)),
+                          timedOut ? " (timeout)" : "");
+        }
+        const auto attempt = failover.poll(now, connected, attemptFailed);
         wifiStatus.store(failover.status(connected),
                          std::memory_order_relaxed);
         if (attempt.has_value()) {
-            WiFi.disconnect(false, false);
-            if (*attempt == WifiNetwork::Primary) {
-                if (strlen(WATER_WIFI_SSID) == 0) {
-                    Serial.println(
-                        "Primary Wi-Fi SSID is not configured in secrets.h");
-                    failover.failAttempt(millis());
-                } else {
-                    WiFi.begin(WATER_WIFI_SSID, WATER_WIFI_PASSWORD);
-                }
-            } else if (strlen(WATER_WIFI_BACKUP_SSID) == 0 ||
-                       strlen(WATER_WIFI_BACKUP_PASSWORD) == 0) {
-                Serial.println(
-                    "Backup Wi-Fi credentials are not configured in secrets.h");
-                failover.failAttempt(millis());
-            } else {
-                WiFi.begin(WATER_WIFI_BACKUP_SSID,
-                           WATER_WIFI_BACKUP_PASSWORD);
-            }
+            startWifiAttempt(*attempt, failover);
             wifiStatus.store(failover.status(false),
                              std::memory_order_relaxed);
         }
 
         webServer.handleClient();
-        if (WiFi.status() == WL_CONNECTED && !timeSyncStarted) {
+        if (wifiConnected.load(std::memory_order_acquire) && !timeSyncStarted) {
             configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
             timeSyncStarted = true;
         }
-        if (WiFi.status() == WL_CONNECTED && !mdnsStarted) {
+        if (wifiConnected.load(std::memory_order_acquire) && !mdnsStarted) {
             if (MDNS.begin(WATER_MDNS_HOSTNAME)) {
                 MDNS.addService("http", "tcp", 80);
                 Serial.print("Dashboard IP: ");
@@ -975,9 +1051,10 @@ WiFi.scanDelete();
                 Serial.println("UNVERIFIED: mDNS startup failed");
             }
         }
-        wifiStatus.store(failover.status(WiFi.status() == WL_CONNECTED),
-                         std::memory_order_relaxed);
-        taskYIELD();
+        wifiStatus.store(
+            failover.status(wifiConnected.load(std::memory_order_acquire)),
+            std::memory_order_relaxed);
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 }  // namespace
@@ -985,7 +1062,8 @@ WiFi.scanDelete();
 void setup() {
     Serial.begin(115200);
     Serial.println("ESP32-C3 water monitor starting (hardware UNVERIFIED)");
-    pinMode(HardwarePins::kPressureAdcPin, INPUT);
+    analogReadResolution(12);
+    analogSetPinAttenuation(HardwarePins::kPressureAdcPin, ADC_11db);
     try {
         monitorContext.settings =
             esp32SettingsStore().load(monitorContext.settings);
@@ -993,6 +1071,9 @@ void setup() {
         Serial.print("Stored settings unavailable; using defaults: ");
         Serial.println(error.what());
     }
+    // Keep the live sampling cadence fixed even if NVS has an older value.
+    monitorContext.settings.sampleIntervalSeconds =
+        MonitorConfig::kSampleIntervalSeconds;
     monitorContext.settings.validate();
     monitorContext.initialState = loadPersistedState();
     PulseCounter& pulseCounter = esp32PulseCounter();
@@ -1009,6 +1090,26 @@ void setup() {
         pdPASS;
     if (!networkStarted) {
         Serial.println("Dashboard network task could not start");
+    }
+    if (WATER_NTFY_TOPIC[0] == '\0') {
+        Serial.println("ntfy disabled; configure WATER_NTFY_TOPIC locally");
+    } else if (!validNtfyTopic(WATER_NTFY_TOPIC)) {
+        Serial.println("ntfy disabled; topic must be 1-64 letters, numbers, - or _");
+    } else {
+        ntfyQueue = xQueueCreate(4, sizeof(LeakEvent));
+        const bool ntfyStarted =
+            ntfyQueue != nullptr &&
+            xTaskCreate(ntfyTask, "water-ntfy", 12288, nullptr, 1, nullptr) ==
+                pdPASS;
+        if (!ntfyStarted) {
+            if (ntfyQueue != nullptr) {
+                vQueueDelete(ntfyQueue);
+                ntfyQueue = nullptr;
+            }
+            Serial.println("ntfy notification task could not start");
+        } else {
+            Serial.println("ntfy leak notifications enabled");
+        }
     }
     const bool monitorStarted =
         xTaskCreate(monitorTask, "water-monitor", 8192, nullptr, 1, nullptr) ==
@@ -1028,24 +1129,6 @@ void setup() {
         sdLoggingDegraded.store(true, std::memory_order_relaxed);
         Serial.println("SD storage task could not start; monitoring continues");
     }
-    const std::uint32_t startupCheckStarted = millis();
-    while (networkStarted && monitorStarted &&
-           !otaStartupReady(
-               networkStarted,
-               networkTaskReady.load(std::memory_order_acquire),
-               monitorStarted,
-               monitorCycleCompleted.load(std::memory_order_acquire)) &&
-           millis() - startupCheckStarted < 5000U) {
-        delay(10);
-    }
-    const bool bootValidated = validateOtaBoot(otaStartupReady(
-        networkStarted, networkTaskReady.load(std::memory_order_acquire),
-        monitorStarted,
-        monitorCycleCompleted.load(std::memory_order_acquire)));
-
-    if (bootValidated && !startOtaUpdater()) {
-        setOtaStatus(OtaPublicStatus::Failed, OtaPublicError::ServiceStart);
-    }
 }
 
 void loop() { taskYIELD(); }
@@ -1056,7 +1139,6 @@ void loop() { taskYIELD(); }
 #include "file_settings_store.h"
 #include "flow_monitor.h"
 #include "simulator.h"
-#include "version.h"
 
 #include <charconv>
 #include <cmath>
@@ -1090,8 +1172,6 @@ void printUsage(std::ostream& output) {
               "  --clock-unavailable           Use uptime without a calendar time\n"
               "  --restart-after N             Reload state after N samples\n"
               "  --sim-pulse-width-us N         Synthetic pulse width (default 1000)\n"
-              "  --current-version X.Y.Z       Current firmware version\n"
-              "  --available-version X.Y.Z     Simulated release version\n"
               "  --help                        Show this help\n";
 }
 
@@ -1127,9 +1207,7 @@ std::string optionValue(int& index, int argc, char** argv) {
     return argv[++index];
 }
 
-SimulatorConfig parseArguments(int argc, char** argv,
-                               std::string& currentVersion,
-                               std::string& availableVersion) {
+SimulatorConfig parseArguments(int argc, char** argv) {
     SimulatorConfig config;
     for (int index = 1; index < argc; ++index) {
         const std::string option = argv[index];
@@ -1198,6 +1276,8 @@ SimulatorConfig parseArguments(int argc, char** argv,
             config.startTimeUtc = parseIso8601Utc(optionValue(index, argc, argv));
         } else if (option == "--output-dir") {
             config.outputDirectory = optionValue(index, argc, argv);
+        } else if (option == "--ntfy-topic") {
+            config.ntfyTopic = optionValue(index, argc, argv);
         } else if (option == "--state-file") {
             config.stateFile = optionValue(index, argc, argv);
         } else if (option == "--wifi-unavailable") {
@@ -1209,29 +1289,18 @@ SimulatorConfig parseArguments(int argc, char** argv,
         } else if (option == "--restart-after") {
             config.restartAfterSamples =
                 parseNumber<std::size_t>(optionValue(index, argc, argv), option);
-        } else if (option == "--current-version") {
-            currentVersion = optionValue(index, argc, argv);
-        } else if (option == "--available-version") {
-            availableVersion = optionValue(index, argc, argv);
         } else {
             throw std::invalid_argument("unknown option: " + option);
         }
     }
     config.settings.validate();
-    if (currentVersion.empty() != availableVersion.empty()) {
-        throw std::invalid_argument(
-            "provide both --current-version and --available-version");
-    }
     return config;
 }
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
-        std::string currentVersion;
-        std::string availableVersion;
-        const SimulatorConfig config =
-            parseArguments(argc, argv, currentVersion, availableVersion);
+        const SimulatorConfig config = parseArguments(argc, argv);
         const SimulationResult result = runSimulation(config);
 
         std::cout << "Samples: " << result.sampleCount << '\n'
@@ -1241,7 +1310,14 @@ int main(int argc, char** argv) {
                   << "Lifetime volume (L): " << result.finalState.totalVolumeLiters
                   << '\n'
                   << "Daily volume (L): " << result.finalState.dailyVolumeLiters
-                  << '\n';
+                  << '\n'
+                  << "Simulated ntfy requests (not sent): "
+                  << result.ntfyNotifications.size() << '\n';
+        for (const auto& notification : result.ntfyNotifications) {
+            std::cout << "  POST " << notification.url << '\n'
+                      << "  Title: " << notification.title << '\n'
+                      << "  Message: " << notification.body << '\n';
+        }
         if (result.dashboardAvailable) {
             std::cout << "Dashboard preview: "
                       << (config.outputDirectory / "index.html").string()
@@ -1256,12 +1332,6 @@ int main(int argc, char** argv) {
         if (!result.persistenceAvailable) {
             std::cout << "State persistence error: "
                       << result.persistenceError << '\n';
-        }
-        if (!currentVersion.empty()) {
-            std::cout << (isNewerVersion(availableVersion, currentVersion)
-                              ? "Update available: "
-                              : "No newer version: ")
-                      << availableVersion << '\n';
         }
         return 0;
     } catch (const std::exception& error) {

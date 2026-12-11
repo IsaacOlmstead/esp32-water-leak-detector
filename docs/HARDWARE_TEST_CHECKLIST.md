@@ -27,13 +27,12 @@ defective.
 - [ ] PASS  [ ] FAIL — Confirm the flowmeter pulse polarity and measure its
   output voltage before connecting it to GPIO10.
 - [ ] PASS  [ ] FAIL — Verify the pressure sensor supply and output range.
-  Measure the 5.1 kΩ/10 kΩ divider values and calculate its output ratio
-  (about 1.51:1). Compare it with the firmware's nominal 2.0 correction and
-  resolve the mismatch before relying on pressure readings.
+  Confirm the two 10 kΩ divider resistors, the 100 nF capacitor from A1/GPIO1
+  to ground, and the firmware's nominal 2.0 correction.
 - [ ] PASS  [ ] FAIL — With the sensor connected to the divider but not to the
   ESP32 ADC, use a multimeter to confirm the divider output stays within the
   ADC-safe voltage range across the sensor's expected range. Never connect
-  the sensor's 4.5 V output directly to GPIO0.
+  the sensor's 4.5 V output directly to A1 / GPIO1.
 - [ ] PASS  [ ] FAIL — Confirm the SD module's supply and logic-level
   requirements, SPI pin labels (SCK GPIO4, MISO GPIO5, MOSI GPIO6, CS GPIO7),
   common ground, and a supported FAT-formatted card. Do not permit automatic
@@ -63,9 +62,9 @@ flowmeter, pressure sensor, and SD card disconnected.
   the dashboard reports the primary profile connected without showing an
   SSID or password.
 - [ ] PASS  [ ] FAIL — Make the primary network unavailable and confirm the
-  bounded retry/backoff eventually connects to the configured backup network
-  (`J&J`). Confirm sensor monitoring continues during Wi-Fi retries and the
-  dashboard reports profile status without credentials.
+  bounded retry/backoff eventually connects to the configured backup network.
+  Confirm sensor monitoring continues during Wi-Fi retries and the dashboard
+  reports profile status without credentials.
 - [ ] PASS  [ ] FAIL — Confirm plausible pressure readings after checking the
   actual divider voltage with a meter. Disconnect or safely simulate an
   out-of-range sensor input and confirm the dashboard reports a pressure
@@ -82,22 +81,6 @@ flowmeter, pressure sensor, and SD card disconnected.
   export, then import a valid CSV to a date with no existing log. Confirm an
   invalid or oversized CSV is rejected and an existing daily file is never
   overwritten. Do not expose the token or device to the public internet.
-
-## OTA and recovery checks
-
-- [ ] PASS  [ ] FAIL — Confirm the running firmware version, configured
-  `0x1F0000` (2,031,616-byte) OTA slot size, and exact signed release manifest
-  size/SHA-256 before testing an update.
-- [ ] PASS  [ ] FAIL — Install a real signed release over HTTPS and confirm
-  the device verifies the signature and image hash, boots the new firmware,
-  starts monitoring/dashboard tasks, and confirms the image only after
-  startup validation.
-- [ ] PASS  [ ] FAIL — In a controlled test, use a deliberately
-  non-confirming test image or other documented safe failure path to verify
-  rollback selects the previously working firmware. Do not interrupt power
-  during an update unless the test plan explicitly permits it.
-- [ ] PASS  [ ] FAIL — Verify a USB/serial recovery path is available and
-  documented before relying on OTA for recovery.
 
 ## Results
 
